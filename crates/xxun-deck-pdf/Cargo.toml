@@ -1,0 +1,26 @@
+[package]
+name = "xxun-deck-pdf"
+version = "0.19.0"
+edition = "2024"
+license = "MIT OR Apache-2.0"
+rust-version = "1.95"
+description = "DeckCraft PDF export (craft-pdf/Krilla): slides, notes pages and handouts with a selectable text layer, links and bookmarks"
+
+# storytold/deckcraft at 7fbdc085, crates/pdf, with the local change listed
+# in LOCAL-CHANGES.md. The sibling crates stay upstream's, at the same commit.
+[dependencies]
+deckcraft-model = { git = "https://github.com/storytold/deckcraft", rev = "7fbdc085ebfd6ded43abd3d12a87377a7a0fa852" }
+deckcraft-fonts = { git = "https://github.com/storytold/deckcraft", rev = "7fbdc085ebfd6ded43abd3d12a87377a7a0fa852" }
+deckcraft-text = { git = "https://github.com/storytold/deckcraft", rev = "7fbdc085ebfd6ded43abd3d12a87377a7a0fa852" }
+deckcraft-render = { git = "https://github.com/storytold/deckcraft", rev = "7fbdc085ebfd6ded43abd3d12a87377a7a0fa852" }
+craft-pdf = { git = "https://github.com/storytold/craft-libs", rev = "63196e66f3033a6623eb629af95a104d26986725", version = "=0.1.0", default-features = false, features = ["write", "write-simple-text"] }
+kurbo = { version = "0.13", features = ["serde"] }
+serde = { version = "1", features = ["derive", "rc"] }
+thiserror = "2"
+log = "0.4"
+
+[dev-dependencies]
+hayro-syntax = { version = "=0.7.2", default-features = false, features = ["std"] }
+
+[target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+krilla = { version = "=0.8.2", default-features = false, features = ["rayon"] }

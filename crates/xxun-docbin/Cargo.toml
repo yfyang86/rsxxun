@@ -1,0 +1,33 @@
+[package]
+name = "xxun-docbin"
+description = "Reader for the Word 97-2003 binary file format (.doc, [MS-DOC]) into the craft-wordmodel document model, with XOR, RC4 and RC4 CryptoAPI password protection."
+version = "0.1.0"
+edition = "2024"
+license = "MIT OR Apache-2.0"
+rust-version = "1.95"
+repository = "https://github.com/storytold/craft-libs"
+
+# storytold/craft-libs at b436ae99, crates/doc-binary, with the local changes
+# listed in LOCAL-CHANGES.md. The sibling crates stay upstream's, at the same
+# commit, so that the model this reader fills is the one wordcraft reads.
+[dependencies]
+craft-cfb = { git = "https://github.com/storytold/craft-libs", rev = "b436ae992591173ce53fdb1314421ba2d8897e49" }
+craft-codepage = { git = "https://github.com/storytold/craft-libs", rev = "b436ae992591173ce53fdb1314421ba2d8897e49" }
+# LOCAL CHANGE (xxun S32): lead and trail bytes of Word 6.0/95 text.
+encoding_rs = "0.8"
+# LOCAL CHANGE (xxun S33): a guess at the code page of text a file does not label.
+chardetng = "0.1"
+craft-wordmodel = { git = "https://github.com/storytold/craft-libs", rev = "b436ae992591173ce53fdb1314421ba2d8897e49" }
+chrono = { version = "0.4.45", default-features = false, features = ["std"] }
+image = { version = "0.25", default-features = false, features = ["png", "bmp"] }
+log = "0.4"
+md4 = "0.11"
+miniz_oxide = "0.9"
+sha1 = "0.11"
+thiserror = "2"
+
+[dev-dependencies]
+cfb = "0.15"
+craft-wordmodel = { git = "https://github.com/storytold/craft-libs", rev = "b436ae992591173ce53fdb1314421ba2d8897e49", features = ["test-support"] }
+proptest = "1"
+serde_json = "1"

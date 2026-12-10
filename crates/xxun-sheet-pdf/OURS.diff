@@ -1,0 +1,631 @@
+--- upstream/src/arabic.rs
++++ xxun/src/arabic.rs
+@@ -418,6 +418,10 @@
+     source: String,
+     bounds: [f32; 4],
+     emboldened: bool,
++    /// LOCAL CHANGE (xxun S17): a glyph of a text or fallback face. Its procedure is written
++    /// once for the document and named by every page that draws it; an Arabic glyph is written
++    /// per page, as upstream does.
++    shared: bool,
+ }
+ 
+ /// The Type3 glyph procedure: a filled outline, also stroked in the text colour when emboldened.
+@@ -454,11 +458,50 @@
+         let emboldened = face.synthetic_bold;
+         let grow = if emboldened { SYNTHETIC_BOLD_STROKE / 2.0 } else { 0.0 };
+         let [x0, y0, x1, y1] = pen.bounds;
+-        self.glyphs.push(Glyph { path: pen.path, width, source, bounds: [x0 - grow, y0 - grow, x1 + grow, y1 + grow], emboldened });
++        self.glyphs.push(Glyph { path: pen.path, width, source, bounds: [x0 - grow, y0 - grow, x1 + grow, y1 + grow], emboldened, shared: false });
+         self.keys.insert(key, index);
+         Ok(index)
+     }
+ 
++    /// LOCAL CHANGE (xxun S13). The place in this page's subset of the glyph a fallback face
++    /// has for `ch`, drawn as `font` asks (a bold cell is emboldened, an italic one slanted):
++    /// `None` when no face has the character, or the page's subset is full — the caller then
++    /// sets it in the named CID font, as before.
++    pub(crate) fn fallback_glyph(&mut self, font: Font, ch: char) -> Result<Option<usize>, Error> {
++        // LOCAL CHANGE (xxun S17): this thread's text face for the font first — it has the
++        // style's own outline, or says what to draw onto the regular one — then, for what the
++        // standard fonts lack, a fallback face, which has one outline for every style.
++        let found = match crate::fallback::text_glyph(font, ch) {
++            Some(found) => found,
++            None if needs_cid(ch) => match crate::fallback::lookup(ch) {
++                Some(found) => crate::fallback::Found { embolden: bold(font), slant: italic(font), ..found },
++                None => return Ok(None),
++            },
++            None => return Ok(None),
++        };
++        // Above every glyph id of the Arabic face, which has the same map.
++        let id = ((found.face as u32 + 1) << 16) | found.glyph;
++        let key = (id, found.embolden, found.slant, ch.to_string());
++        if let Some(index) = self.keys.get(&key) {
++            return Ok(Some(*index));
++        }
++        if self.glyphs.len() >= MAX_SUBSET_GLYPHS {
++            return Ok(None);
++        }
++        let (path, bounds) = crate::fallback::outline(found, if found.slant { 0.212_556_56 } else { 0.0 })?;
++        if self.bytes.saturating_add(path.len()).saturating_add(8) > MAX_SUBSET_BYTES {
++            return Ok(None);
++        }
++        let index = self.glyphs.len();
++        self.bytes += path.len() + 8;
++        let emboldened = found.embolden;
++        let grow = if emboldened { SYNTHETIC_BOLD_STROKE / 2.0 } else { 0.0 };
++        let [x0, y0, x1, y1] = bounds;
++        self.glyphs.push(Glyph { path, width: f32::from(found.advance), source: ch.to_string(), bounds: [x0 - grow, y0 - grow, x1 + grow, y1 + grow], emboldened, shared: true });
++        self.keys.insert(key, index);
++        Ok(Some(index))
++    }
++
+     pub(crate) fn text(&mut self, font: Font, text: &str, size: f32, direction: TextDirection) -> Result<String, Error> {
+         let layout = layout(font, text, direction)?;
+         let mut out = format!("/Span << /ActualText {} >> BDC\nBT\n", unicode_string(text, true));
+@@ -490,7 +533,7 @@
+     }
+ 
+     /// Writes the subset fonts into `out` and returns their page resource entries.
+-    pub(crate) fn write_objects(&self, next: &mut u32, out: &mut craft_pdf::classic::Writer) -> Result<String, Error> {
++    pub(crate) fn write_objects(&self, next: &mut u32, out: &mut craft_pdf::classic::Writer, shared: &mut std::collections::HashMap<String, u32>) -> Result<String, Error> {
+         let mut resources = String::new();
+         for (batch, glyphs) in self.glyphs.chunks(255).enumerate() {
+             let id = *next;
+@@ -503,12 +546,22 @@
+             let mut bounds = [0.0_f32; 4];
+             for (i, glyph) in glyphs.iter().enumerate() {
+                 let code = i + 1;
+-                let _ = write!(procs, "/g{code} {} 0 R ", *next);
+                 let _ = write!(names, "/g{code} ");
+                 let _ = write!(widths, "{} ", n(glyph.width));
+                 let body = glyph_procedure(glyph);
+-                out.stream(*next, "", body.as_bytes())?;
+-                *next += 1;
++                let object = match glyph.shared.then(|| shared.get(&body).copied()).flatten() {
++                    Some(object) => object,
++                    None => {
++                        let object = *next;
++                        out.stream(object, "", body.as_bytes())?;
++                        *next += 1;
++                        if glyph.shared {
++                            shared.insert(body, object);
++                        }
++                        object
++                    }
++                };
++                let _ = write!(procs, "/g{code} {object} 0 R ");
+                 bounds[0] = bounds[0].min(glyph.bounds[0]);
+                 bounds[1] = bounds[1].min(glyph.bounds[1]);
+                 bounds[2] = bounds[2].max(glyph.bounds[2]);
+@@ -553,7 +606,7 @@
+ }
+ 
+ #[derive(Default)]
+-struct Pen {
++pub(crate) struct Pen {
+     path: String,
+     point: [f32; 2],
+     bounds: [f32; 4],
+@@ -562,6 +615,14 @@
+ }
+ 
+ impl Pen {
++    /// LOCAL CHANGE (xxun S13): a pen for the fallback glyphs, and what it drew.
++    pub(crate) fn sheared(shear: f32) -> Self {
++        Self { shear, ..Default::default() }
++    }
++    pub(crate) fn finish(self) -> Option<(String, [f32; 4])> {
++        (!self.full).then_some((self.path, self.bounds))
++    }
++
+     fn point(&mut self, x: f32, y: f32) -> [f32; 2] {
+         let x = x + self.shear * y;
+         self.bounds[0] = self.bounds[0].min(x);
+@@ -628,7 +689,7 @@
+         assert!(!super::needs_synthetic_bold("craft:Noto Sans Arabic:Regular", b"static", false));
+         assert!(!super::needs_synthetic_bold("craft:Noto Sans Arabic:Bold", b"static", true));
+         let glyph =
+-            |emboldened| super::Glyph { path: "0 0 m 10 0 l 10 10 l h\n".into(), width: 500.0, source: String::new(), bounds: [0.0; 4], emboldened };
++            |emboldened| super::Glyph { path: "0 0 m 10 0 l 10 10 l h\n".into(), width: 500.0, source: String::new(), bounds: [0.0; 4], emboldened, shared: false };
+         assert_eq!(super::glyph_procedure(&glyph(false)), "500 0 d0\n0 0 m 10 0 l 10 10 l h\nf\n");
+         assert_eq!(super::glyph_procedure(&glyph(true)), "500 0 d0\n30 w 1 j\n0 0 m 10 0 l 10 10 l h\nB\n");
+     }
+--- upstream/src/fallback.rs
++++ xxun/src/fallback.rs
+@@ -0,0 +1,302 @@
++//! LOCAL CHANGE (xxun S13). Glyphs for the characters the standard fonts lack.
++//!
++//! The fourteen standard fonts cover Windows-1252. Everything else — CJK, Cyrillic, Greek, … —
++//! was set in a CID font the file only names (`STSong-Light`): a reader without that font shows
++//! nothing and extracts nothing. Here the program that writes the PDF gives the faces of its
++//! machine once ([`set_fallback_fonts`]), in the order to try them; a character one of them has
++//! is drawn with that face's outline, embedded in the page's Type 3 subset beside the Arabic
++//! glyphs (`arabic::Subset::fallback_glyph`), with its own advance and a `ToUnicode` entry. A
++//! character no face has keeps the named CID font, and the page counts it.
++//!
++//! No shaping: one character, one glyph, left to right. That is right for Han, kana, Hangul
++//! syllables, Cyrillic and Greek; scripts that need shaping (Indic, Thai marks) are drawn
++//! unshaped, which is still more than a font the reader may not have.
++
++use std::cell::RefCell;
++use std::collections::HashMap;
++use std::sync::OnceLock;
++
++use skrifa::{
++    FontRef, MetadataProvider,
++    instance::{LocationRef, Size},
++    outline::DrawSettings,
++};
++
++use crate::Error;
++
++/// Faces tried at most, and the size of one face file.
++const MAX_FACES: usize = 16;
++const MAX_FACE_BYTES: usize = 64 << 20;
++
++struct Face {
++    bytes: Vec<u8>,
++    index: u32,
++}
++
++impl Face {
++    fn font(&self) -> Option<FontRef<'_>> {
++        FontRef::from_index(&self.bytes, self.index).ok()
++    }
++}
++
++static FACES: OnceLock<Vec<Face>> = OnceLock::new();
++
++/// Give the faces to draw characters outside Windows-1252 with: each a font file's bytes and
++/// the index of the face in it (0 for a file with one face), in the order to try them. Faces
++/// that are not fonts, or too large, are left out. Only the first call counts; it returns how
++/// many faces were kept, a later call `None`.
++pub fn set_fallback_fonts(fonts: Vec<(Vec<u8>, u32)>) -> Option<usize> {
++    let faces: Vec<Face> = fonts
++        .into_iter()
++        .filter(|(bytes, index)| bytes.len() <= MAX_FACE_BYTES && FontRef::from_index(bytes, *index).is_ok())
++        .take(MAX_FACES)
++        .map(|(bytes, index)| Face { bytes, index })
++        .collect();
++    let kept = faces.len();
++    FACES.set(faces).ok().map(|()| kept)
++}
++
++/// Whether any fallback face was given.
++pub fn has_fallback_fonts() -> bool {
++    FACES.get().is_some_and(|faces| !faces.is_empty())
++}
++
++/// Where a character's glyph is: the face, the glyph, and its advance in 1/1000 em.
++#[derive(Clone, Copy, Debug, PartialEq, Eq)]
++pub(crate) struct Found {
++    /// A fallback face by its place in the list; a text face of this thread from [`TEXT_FACE`].
++    pub face: usize,
++    pub glyph: u32,
++    pub advance: u16,
++    /// The face is upright or regular where the text asks for italic or bold: the outline is
++    /// slanted, or stroked, to say so.
++    pub slant: bool,
++    pub embolden: bool,
++}
++
++// ---------------------------------------------------------------- text faces (xxun S17)
++
++/// LOCAL CHANGE (xxun S17). The first face id of this thread's text faces: family (sans, serif,
++/// mono) times four styles (regular, bold, italic, bold italic) follow.
++pub(crate) const TEXT_FACE: usize = 1000;
++
++/// The faces Latin text is measured and drawn in, instead of the standard fonts: for each of
++/// the three families a font is reduced to, the regular, bold, italic and bold italic face (a
++/// font file's bytes and the index of the face in it). `None` keeps the standard font for that
++/// family or draws the style from the regular face (stroked for bold, slanted for italic).
++#[derive(Clone, Default)]
++pub struct TextFaces {
++    pub sans: [Option<(std::sync::Arc<Vec<u8>>, u32)>; 4],
++    pub serif: [Option<(std::sync::Arc<Vec<u8>>, u32)>; 4],
++    pub mono: [Option<(std::sync::Arc<Vec<u8>>, u32)>; 4],
++}
++
++thread_local! {
++    static TEXT: RefCell<Option<TextFaces>> = const { RefCell::new(None) };
++    static TEXT_SEEN: RefCell<HashMap<(u8, char), Option<Found>>> = RefCell::new(HashMap::new());
++    static OUTLINES: RefCell<HashMap<(usize, u32, bool), (String, [f32; 4])>> = RefCell::new(HashMap::new());
++    /// Whether text faces are set, and what each ASCII character is in each of the twelve
++    /// fonts: a sheet of numbers measures the same ten digits a million times.
++    static TEXT_SET: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
++    static TEXT_ASCII: RefCell<Vec<Option<Option<Found>>>> = const { RefCell::new(Vec::new()) };
++}
++
++/// Set, for the documents this thread draws from now on, the faces of Latin text; `None` goes
++/// back to the standard fonts. A column sized for a workbook's font holds its numbers only when
++/// they are measured in that font's metrics: Helvetica's digits are a tenth wider than
++/// Calibri's. The glyphs drawn are embedded in each page's subset, as the fallback glyphs are.
++pub fn set_text_faces(faces: Option<TextFaces>) {
++    let faces = faces.filter(|f| [&f.sans, &f.serif, &f.mono].iter().any(|family| family[0].as_ref().is_some_and(|(bytes, index)| FontRef::from_index(bytes, *index).is_ok())));
++    TEXT_SET.with(|set| set.set(faces.is_some()));
++    TEXT.with(|text| *text.borrow_mut() = faces);
++    TEXT_SEEN.with(|seen| seen.borrow_mut().clear());
++    TEXT_ASCII.with(|ascii| {
++        let mut ascii = ascii.borrow_mut();
++        ascii.clear();
++        ascii.resize(12 * 128, None);
++    });
++    // The outlines of the faces that were set are another workbook's.
++    OUTLINES.with(|outlines| outlines.borrow_mut().retain(|(face, _, _), _| *face < TEXT_FACE));
++}
++
++/// (family, style) of a text font: sans, serif, mono; regular, bold, italic, bold italic.
++fn slot(font: crate::Font) -> Option<(usize, usize)> {
++    use crate::Font as F;
++    Some(match font {
++        F::Helvetica => (0, 0),
++        F::HelveticaBold => (0, 1),
++        F::HelveticaOblique => (0, 2),
++        F::HelveticaBoldOblique => (0, 3),
++        F::TimesRoman => (1, 0),
++        F::TimesBold => (1, 1),
++        F::TimesItalic => (1, 2),
++        F::TimesBoldItalic => (1, 3),
++        F::Courier => (2, 0),
++        F::CourierBold => (2, 1),
++        F::CourierOblique => (2, 2),
++        F::CourierBoldOblique => (2, 3),
++        F::Symbol => return None,
++    })
++}
++
++fn with_text_face<T>(family: usize, style: usize, f: impl FnOnce(FontRef<'_>) -> Option<T>) -> Option<T> {
++    TEXT.with(|text| {
++        let text = text.borrow();
++        let faces = match (text.as_ref()?, family) {
++            (t, 0) => &t.sans,
++            (t, 1) => &t.serif,
++            (t, _) => &t.mono,
++        };
++        let (bytes, index) = faces.get(style)?.as_ref()?;
++        f(FontRef::from_index(bytes, *index).ok()?)
++    })
++}
++
++/// The glyph this thread's text face for `font` has for `ch`: the face of the style when the
++/// family has one, else its regular face with the style drawn onto it.
++pub(crate) fn text_glyph(font: crate::Font, ch: char) -> Option<Found> {
++    if !TEXT_SET.with(std::cell::Cell::get) {
++        return None;
++    }
++    let (family, style) = slot(font)?;
++    let key = ((family * 4 + style) as u8, ch);
++    let ascii = ((ch as u32) < 128).then(|| usize::from(key.0) * 128 + ch as usize);
++    if let Some(at) = ascii {
++        if let Some(found) = TEXT_ASCII.with(|seen| seen.borrow().get(at).copied().flatten()) {
++            return found;
++        }
++    } else if let Some(found) = TEXT_SEEN.with(|seen| seen.borrow().get(&key).copied()) {
++        return found;
++    }
++    let find = |from: usize| {
++        with_text_face(family, from, |font| {
++            let glyph = font.charmap().map(ch).filter(|glyph| glyph.to_u32() != 0 && glyph.to_u32() <= 0xFFFF)?;
++            let advance = font.glyph_metrics(Size::new(1000.0), LocationRef::default()).advance_width(glyph)?;
++            let advance = if advance.is_finite() { advance.round().clamp(0.0, 4000.0) as u16 } else { return None };
++            Some(Found { face: TEXT_FACE + family * 4 + from, glyph: glyph.to_u32(), advance, slant: false, embolden: false })
++        })
++    };
++    // The style's own face; else the bold one slanted or the italic one stroked; else the
++    // regular one with both.
++    let found = find(style)
++        .or_else(|| (style == 3).then(|| find(1).map(|f| Found { slant: true, ..f })).flatten())
++        .or_else(|| (style == 3).then(|| find(2).map(|f| Found { embolden: true, ..f })).flatten())
++        .or_else(|| (style != 0).then(|| find(0).map(|f| Found { embolden: style & 1 != 0, slant: style & 2 != 0, ..f })).flatten());
++    match ascii {
++        Some(at) => TEXT_ASCII.with(|seen| {
++            if let Some(slot) = seen.borrow_mut().get_mut(at) {
++                *slot = Some(found);
++            }
++        }),
++        None => TEXT_SEEN.with(|seen| {
++            let mut seen = seen.borrow_mut();
++            if seen.len() < MAX_SEEN {
++                seen.insert(key, found);
++            }
++        }),
++    }
++    found
++}
++
++thread_local! {
++    /// Characters already looked up on this thread: a sheet measures each of its cells.
++    static SEEN: RefCell<HashMap<char, Option<Found>>> = RefCell::new(HashMap::new());
++    /// Characters this thread drew in the named CID font since the count was last taken.
++    static UNEMBEDDED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
++}
++
++pub(crate) fn note_unembedded() {
++    UNEMBEDDED.with(|count| count.set(count.get().saturating_add(1)));
++}
++
++/// The characters drawn on this thread, since the last call, for which the file holds no glyph:
++/// no fallback face has them (or none was given), so they are set in a font the reader of the
++/// PDF must have. For a program that renders through a layer that does not hand the document
++/// back ([`crate::PdfDoc::unembedded_chars`] is the same count for one document).
++pub fn take_unembedded_chars() -> usize {
++    UNEMBEDDED.with(|count| count.replace(0))
++}
++
++/// Lookups remembered per thread.
++const MAX_SEEN: usize = 1 << 17;
++
++fn find(ch: char) -> Option<Found> {
++    for (face, data) in FACES.get()?.iter().enumerate() {
++        let Some(font) = data.font() else { continue };
++        let Some(glyph) = font.charmap().map(ch).filter(|glyph| glyph.to_u32() != 0 && glyph.to_u32() <= 0xFFFF) else { continue };
++        let advance = font.glyph_metrics(Size::new(1000.0), LocationRef::default()).advance_width(glyph).unwrap_or(1000.0);
++        // An advance a page can use: a zero-width mark still takes no room, nothing is wider
++        // than two ems.
++        let advance = if advance.is_finite() { advance.round().clamp(0.0, 2000.0) as u16 } else { 1000 };
++        return Some(Found { face, glyph: glyph.to_u32(), advance, slant: false, embolden: false });
++    }
++    None
++}
++
++/// The glyph a fallback face has for `ch`.
++pub(crate) fn lookup(ch: char) -> Option<Found> {
++    if !has_fallback_fonts() {
++        return None;
++    }
++    SEEN.with(|seen| {
++        let mut seen = seen.borrow_mut();
++        if let Some(found) = seen.get(&ch) {
++            return *found;
++        }
++        let found = find(ch);
++        if seen.len() < MAX_SEEN {
++            seen.insert(ch, found);
++        }
++        found
++    })
++}
++
++/// The outline of a glyph of a fallback face at 1000 units to the em, as PDF path operators,
++/// with its bounds; `shear` slants it (an italic cell).
++pub(crate) fn outline(found: Found, shear: f32) -> Result<(String, [f32; 4]), Error> {
++    // (S17) Drawn once a thread: every page of a ledger has the same digits.
++    let key = (found.face, found.glyph, shear != 0.0);
++    if let Some(drawn) = OUTLINES.with(|outlines| outlines.borrow().get(&key).cloned()) {
++        return Ok(drawn);
++    }
++    let drawn = outline_uncached(found, shear)?;
++    OUTLINES.with(|outlines| {
++        let mut outlines = outlines.borrow_mut();
++        if outlines.len() < MAX_SEEN {
++            outlines.insert(key, drawn.clone());
++        }
++    });
++    Ok(drawn)
++}
++
++fn outline_uncached(found: Found, shear: f32) -> Result<(String, [f32; 4]), Error> {
++    let draw = |font: FontRef<'_>| -> Result<(String, [f32; 4]), Error> {
++        let glyph = font.outline_glyphs().get(found.glyph.into()).ok_or_else(|| Error("Missing PDF fallback glyph outline".into()))?;
++        let mut pen = crate::arabic::Pen::sheared(shear);
++        glyph
++            .draw(DrawSettings::unhinted(Size::new(1000.0), LocationRef::default()), &mut pen)
++            .map_err(|e| Error(format!("Cannot draw PDF fallback glyph: {e}")))?;
++        pen.finish().ok_or_else(|| Error("PDF fallback glyph outline is too large".into()))
++    };
++    if let Some(text) = found.face.checked_sub(TEXT_FACE) {
++        return with_text_face(text / 4, text % 4, |font| Some(draw(font))).unwrap_or_else(|| Err(Error("Missing PDF text font".into())));
++    }
++    let font = FACES.get().and_then(|faces| faces.get(found.face)).and_then(Face::font).ok_or_else(|| Error("Missing PDF fallback font".into()))?;
++    draw(font)
++}
++
++#[cfg(test)]
++mod tests {
++    /// With no faces set, a font is measured by its own table: every other test of the crate
++    /// relies on it. (Setting faces is tested from the program that chooses them: the fallback
++    /// faces are one per process, and would change what the other tests here measure.)
++    #[test]
++    fn without_text_faces_the_standard_tables_measure() {
++        super::set_text_faces(None);
++        assert_eq!(super::text_glyph(crate::Font::Helvetica, '0'), None);
++        assert_eq!(crate::Font::Helvetica.char_width('0'), 556);
++        // A set of faces with no regular face of any family is no set.
++        super::set_text_faces(Some(super::TextFaces::default()));
++        assert_eq!(super::text_glyph(crate::Font::Helvetica, '0'), None);
++    }
++}
+--- upstream/src/lib.rs
++++ xxun/src/lib.rs
+@@ -15,9 +15,12 @@
+ #![forbid(unsafe_code)]
+ 
+ mod arabic;
++// LOCAL CHANGE (xxun S13).
++mod fallback;
+ mod metrics;
+ mod symbol;
+ 
++pub use fallback::{TextFaces, has_fallback_fonts, set_fallback_fonts, set_text_faces, take_unembedded_chars};
+ pub use symbol::{symbol_code, symbol_width};
+ 
+ /// Paragraph base direction. Context follows spreadsheet reading order: the first
+@@ -231,6 +234,10 @@
+         if self == Font::Symbol {
+             return symbol_code(c).and_then(symbol_width).unwrap_or(500);
+         }
++        // LOCAL CHANGE (xxun S17): the advance in the face this thread draws the font with.
++        if let Some(found) = fallback::text_glyph(self, c) {
++            return found.advance;
++        }
+         let table: Option<&[u16; 95]> = match self {
+             Font::Helvetica | Font::HelveticaOblique => Some(&metrics::HELVETICA),
+             Font::HelveticaBold | Font::HelveticaBoldOblique => Some(&metrics::HELVETICA_BOLD),
+@@ -239,7 +246,8 @@
+             _ => None,
+         };
+         if needs_cid(c) {
+-            return CID_WIDTH;
++            // LOCAL CHANGE (xxun S13): the advance of the glyph that will be drawn.
++            return fallback::lookup(c).map_or(CID_WIDTH, |found| found.advance);
+         }
+         let Some(table) = table else { return 600 };
+         let ascii = |c: char| -> Option<u16> {
+@@ -349,6 +357,28 @@
+     s
+ }
+ 
++/// LOCAL CHANGE (xxun S17). The codes of embedded glyphs, given as hex digits, as the shorter of
++/// a hex string and a literal one: a page of a ledger is mostly such strings.
++fn glyph_string(hex: &str) -> String {
++    let mut literal = String::with_capacity(hex.len() / 2 + 2);
++    literal.push('(');
++    for pair in hex.as_bytes().chunks(2) {
++        let code = std::str::from_utf8(pair).ok().and_then(|pair| u8::from_str_radix(pair, 16).ok()).unwrap_or(b'?');
++        match code {
++            b'(' | b')' | b'\\' => {
++                literal.push('\\');
++                literal.push(code as char);
++            }
++            0x20..=0x7E => literal.push(code as char),
++            _ => {
++                let _ = write!(literal, "\\{code:03o}");
++            }
++        }
++    }
++    literal.push(')');
++    if literal.len() < hex.len() + 2 { literal } else { format!("<{hex}>") }
++}
++
+ /// A PDF literal string `( … )` for `text` in WinAnsiEncoding.
+ fn pdf_string(text: &str) -> String {
+     pdf_string_in(text, false)
+@@ -525,6 +555,9 @@
+     arabic: arabic::Subset,
+     error: Option<Error>,
+     missing_arabic_font: bool,
++    /// LOCAL CHANGE (xxun S13): characters set in the named CID font, for which no glyph is
++    /// in the file.
++    unembedded_chars: usize,
+ }
+ 
+ /// Most bytes of content per page before further drawing is dropped (keeps hostile inputs from
+@@ -881,22 +914,63 @@
+         // Symbol text is one run in Symbol's own encoding (the CID font has no maths symbols).
+         let symbol = font == Font::Symbol;
+         let uses_cid = |c: char| !symbol && needs_cid(c);
+-        let mut rest: &str = &visual;
+-        while let Some(first) = rest.chars().next() {
+-            let cid = uses_cid(first);
+-            let end = rest.char_indices().find(|(_, c)| uses_cid(*c) != cid).map_or(rest.len(), |(i, _)| i);
+-            let (run, tail) = rest.split_at(end);
+-            let (slot, string) = if cid { (CID_FONT, pdf_utf16_string(run)) } else { (fi, pdf_string_in(run, symbol)) };
+-            if let Some(f) = self.fonts.get_mut(slot) {
++        // LOCAL CHANGE (xxun S13). Three kinds of run: the standard font, a batch of the page's
++        // embedded subset (255 glyphs a font), and — for what no fallback face has — the named
++        // CID font. A run's glyphs advance by their own widths, which are what `char_width`
++        // measured the text with.
++        #[derive(Clone, Copy, PartialEq)]
++        enum Kind {
++            Ansi,
++            Embedded(usize),
++            Cid,
++        }
++        let mut pieces: Vec<(Kind, String)> = Vec::new();
++        for c in visual.chars() {
++            // (S17) A glyph of a text face or of a fallback face; else the standard font for
++            // what it has, and the named CID font for the rest.
++            let embedded = if symbol || c.is_control() {
++                Ok(None)
++            } else {
++                self.arabic.fallback_glyph(font, c)
++            };
++            let (kind, piece) = match embedded {
++                Ok(Some(index)) => (Kind::Embedded(index / 255), format!("{:02X}", index % 255 + 1)),
++                Ok(None) if !uses_cid(c) => (Kind::Ansi, c.to_string()),
++                Ok(None) => {
++                    self.unembedded_chars += 1;
++                    fallback::note_unembedded();
++                    (Kind::Cid, c.to_string())
++                }
++                Err(error) => {
++                    self.error.get_or_insert(error);
++                    return;
++                }
++            };
++            match pieces.last_mut() {
++                Some((last, text)) if *last == kind => text.push_str(&piece),
++                _ => pieces.push((kind, piece)),
++            }
++        }
++        for (kind, run) in &pieces {
++            let (name, string) = match kind {
++                Kind::Ansi => (format!("F{}", fi + 1), pdf_string_in(run, symbol)),
++                Kind::Embedded(batch) => (format!("A{}", batch + 1), glyph_string(run)),
++                Kind::Cid => (format!("F{}", CID_FONT + 1), pdf_utf16_string(run)),
++            };
++            let slot = match kind {
++                Kind::Ansi => Some(fi),
++                Kind::Cid => Some(CID_FONT),
++                Kind::Embedded(_) => None,
++            };
++            if let Some(f) = slot.and_then(|slot| self.fonts.get_mut(slot)) {
+                 *f = true;
+             }
+             let first_run = runs.is_empty();
+-            let _ = writeln!(runs, "/F{} {} Tf", slot + 1, size);
++            let _ = writeln!(runs, "/{name} {size} Tf");
+             if first_run {
+                 let _ = writeln!(runs, "{matrix} Tm");
+             }
+             let _ = writeln!(runs, "{string} Tj");
+-            rest = tail;
+         }
+         let mut s = String::new();
+         self.set_fill(&mut s, color);
+@@ -1032,6 +1106,7 @@
+             arabic: arabic::Subset::default(),
+             error: None,
+             missing_arabic_font: false,
++            unembedded_chars: 0,
+         });
+         let i = self.pages.len() - 1;
+         &mut self.pages[i]
+@@ -1052,6 +1127,13 @@
+         self.pages.iter().any(|page| page.missing_arabic_font)
+     }
+ 
++    /// LOCAL CHANGE (xxun S13). Characters drawn in the named CID font: no fallback face has
++    /// them (or none was given), so the file holds no glyph for them and a reader shows them
++    /// only if it has that font. Their text is in the file all the same.
++    pub fn unembedded_chars(&self) -> usize {
++        self.pages.iter().map(|page| page.unembedded_chars).sum()
++    }
++
+     /// Serializes the document. A document without pages gets one blank Letter page.
+     ///
+     /// Every object is written straight into the output buffer (nothing is staged in an
+@@ -1131,8 +1213,10 @@
+         // Images already written, by content hash: (page, image, object id). A hash match is
+         // confirmed by comparing the pixels before an object is shared.
+         let mut written: HashMap<u64, Vec<(usize, usize, u32)>> = HashMap::new();
++        // LOCAL CHANGE (xxun S17): the procedures of text and fallback glyphs already written.
++        let mut shared_glyphs: HashMap<String, u32> = HashMap::new();
+         for (pi, ((page, content), links)) in self.pages.iter().zip(contents).zip(page_links).enumerate() {
+-            let arabic_fonts = page.arabic.write_objects(&mut next, &mut out)?;
++            let arabic_fonts = page.arabic.write_objects(&mut next, &mut out, &mut shared_glyphs)?;
+             let page_fonts = format!("{font_dict}{arabic_fonts}");
+             let mut xobjects = String::new();
+             for (k, img) in page.images.iter().enumerate() {
+--- upstream/src/tests.rs
++++ xxun/src/tests.rs
+@@ -1138,7 +1138,7 @@
+     assert!(page.content.contains("(! ABC) Tj"), "{}", page.content);
+     let mut objects = craft_pdf::classic::Writer::with_capacity(0).unwrap();
+     let mut next = 4;
+-    assert!(page.arabic.write_objects(&mut next, &mut objects).unwrap().is_empty());
++    assert!(page.arabic.write_objects(&mut next, &mut objects, &mut std::collections::HashMap::new()).unwrap().is_empty());
+     assert_eq!(next, 4, "Latin-only RTL text must not allocate Arabic font objects");
+     assert_eq!(text_width_with_direction(Font::Helvetica, 12.0, source, TextDirection::RightToLeft), text_width(Font::Helvetica, 12.0, source));
+     let pdf = doc.finish().unwrap();

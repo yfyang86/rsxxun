@@ -1,0 +1,670 @@
+--- upstream/src/doc/mathrtf.rs
++++ xxun/src/doc/mathrtf.rs
+@@ -0,0 +1,295 @@
++//! LOCAL CHANGE (xxun S40). RTF math, read.
++//!
++//! Word writes an equation into RTF as OMML spelled in control words: `{\mf{\mnum …}{\mden …}}`
++//! is `<m:f><m:num>…</m:num><m:den>…</m:den></m:f>`, a run is `{\mr\msty2 x}`, a property's value
++//! is the text of its group (`{\mchr \u8721 ?}`, `{\mdegHide on}`). The whole of it sits in
++//! `{\mmath{\*\moMath …}}` (inline) or `{\mmath{\*\moMathPara{\*\moMath …}…}}` (display), with a
++//! picture of the equation for readers that know no math (`\mmathPict`).
++//!
++//! This reader had the math destinations among those it skips, so an equation was dropped — and
++//! with a display equation the paragraph it is. Here the control words are turned back into OMML
++//! text and read by `craft-math`, the reader of the same markup in a `.docx`.
++
++use crate::lex::{Token, Tokens};
++
++/// Deepest nesting of math groups read; deeper ones are dropped with their content.
++const MAX_DEPTH: usize = 64;
++/// Most elements of one equation.
++const MAX_NODES: usize = 20_000;
++
++/// One group of the math markup.
++#[derive(Default)]
++struct Group {
++    /// The OMML element's local name (`f`, `num`, `r`), empty for a group that names none.
++    name: String,
++    children: Vec<Group>,
++    text: String,
++    /// A run's `\mscr`, `\msty`, `\mnor`.
++    script: Option<i32>,
++    style: Option<i32>,
++    normal: bool,
++}
++
++/// The equations of one `\mmath` group, whose bytes after the word are `inner` (up to, not
++/// including, the brace that closes the group): each as OMML text and whether it is displayed.
++/// `None` when the markup is not what Word writes; the caller then keeps the characters
++/// ([`plain_text`]).
++pub(super) fn equations(inner: &[u8]) -> Option<Vec<(String, bool)>> {
++    let mut tokens = Tokens::new(inner);
++    let mut nodes = 0usize;
++    let mut top = Group::default();
++    read_children(&mut tokens, &mut top, 0, &mut nodes)?;
++    let mut out = Vec::new();
++    for g in &top.children {
++        match g.name.as_str() {
++            "oMath" => out.push((omml(g)?, false)),
++            "oMathPara" => {
++                for m in g.children.iter().filter(|c| c.name == "oMath") {
++                    out.push((omml(m)?, true));
++                }
++            }
++            _ => {}
++        }
++    }
++    (!out.is_empty()).then_some(out)
++}
++
++/// The characters of the runs (`\mr`) of a `\mmath` group, in order, whatever is around them:
++/// what is kept of an equation that could not be rebuilt.
++pub(super) fn plain_text(inner: &[u8]) -> String {
++    let mut out = String::new();
++    // For each open group: whether it is a run, and whether its first word is still to come.
++    let mut groups: Vec<(bool, bool)> = Vec::new();
++    let mut skip = 0usize;
++    for token in Tokens::new(inner) {
++        let in_run = groups.last().is_some_and(|g| g.0);
++        match token {
++            Token::Open => groups.push((false, true)),
++            Token::Close => {
++                groups.pop();
++            }
++            Token::Star => {}
++            Token::Word { name, param } => {
++                if let Some(group) = groups.last_mut() {
++                    if group.1 {
++                        *group = (name == "mr", false);
++                    }
++                }
++                if name == "u" && in_run {
++                    let code = param.unwrap_or(0);
++                    let code = if code < 0 { code + 65_536 } else { code };
++                    out.push(u32::try_from(code).ok().and_then(char::from_u32).unwrap_or('\u{FFFD}'));
++                    skip = 1;
++                }
++            }
++            Token::Text(bytes) if in_run => {
++                let bytes = &bytes[skip.min(bytes.len())..];
++                skip = 0;
++                out.extend(bytes.iter().map(|b| craft_codepage::cp1252(*b)));
++            }
++            Token::Hex(b) if in_run => {
++                if skip > 0 {
++                    skip -= 1;
++                } else {
++                    out.push(craft_codepage::cp1252(b));
++                }
++            }
++            _ => {}
++        }
++        if out.len() > 100_000 {
++            break;
++        }
++    }
++    out
++}
++
++/// Reads tokens into `into` until the group closes or the input ends.
++fn read_children(tokens: &mut Tokens, into: &mut Group, depth: usize, nodes: &mut usize) -> Option<()> {
++    // After `\uN`, the character that stands for it in old readers is passed over.
++    let mut skip = 0usize;
++    while let Some(token) = tokens.next() {
++        match token {
++            Token::Open => {
++                *nodes += 1;
++                if depth >= MAX_DEPTH || *nodes > MAX_NODES {
++                    return None;
++                }
++                let mut child = Group::default();
++                read_group(tokens, &mut child, depth + 1, nodes)?;
++                if !child.name.is_empty() {
++                    into.children.push(child);
++                }
++            }
++            Token::Close => return Some(()),
++            Token::Word { name: "u", param } => {
++                let code = param.unwrap_or(0);
++                let code = if code < 0 { code + 65_536 } else { code };
++                into.text.push(u32::try_from(code).ok().and_then(char::from_u32).unwrap_or('\u{FFFD}'));
++                skip = 1;
++            }
++            Token::Word { name: "mscr", param } => into.script = param,
++            Token::Word { name: "msty", param } => into.style = param,
++            Token::Word { name: "mnor", param } => into.normal = param != Some(0),
++            Token::Word { .. } | Token::Star | Token::Bin(_) => {}
++            Token::Hex(b) => {
++                if skip > 0 {
++                    skip -= 1;
++                } else {
++                    into.text.push(craft_codepage::cp1252(b));
++                }
++            }
++            Token::Symbol(b) => match b {
++                b'\\' | b'{' | b'}' => into.text.push(char::from(b)),
++                b'~' => into.text.push('\u{A0}'),
++                _ => {}
++            },
++            Token::Text(bytes) => {
++                let bytes = &bytes[skip.min(bytes.len())..];
++                skip = 0;
++                into.text.extend(bytes.iter().map(|b| craft_codepage::cp1252(*b)));
++            }
++        }
++    }
++    Some(())
++}
++
++/// Reads one group, just opened: its name from its first control word, then its content. A
++/// group that is not math (formatting, the fallback picture) is read past.
++fn read_group(tokens: &mut Tokens, group: &mut Group, depth: usize, nodes: &mut usize) -> Option<()> {
++    let mut peek = tokens.clone();
++    let mut first = peek.next();
++    if matches!(first, Some(Token::Star)) {
++        first = peek.next();
++    }
++    match first {
++        Some(Token::Word { name, .. }) if name != "mmathPict" && name != "mctrlPr" && name.len() > 1 && name.starts_with('m') && element(&name[1..]) => {
++            group.name = name[1..].to_string();
++            *tokens = peek;
++            read_children(tokens, group, depth, nodes)
++        }
++        // Anything else: to its closing brace, nothing kept.
++        _ => {
++            let mut open = 1usize;
++            for token in tokens.by_ref() {
++                match token {
++                    Token::Open => open += 1,
++                    Token::Close => {
++                        open -= 1;
++                        if open == 0 {
++                            return Some(());
++                        }
++                    }
++                    _ => {}
++                }
++            }
++            Some(())
++        }
++    }
++}
++
++/// Whether `name` is an OMML element this reader writes out: the structures, their parts and
++/// their properties. (A name outside the list is formatting or something newer; its group is
++/// read past.)
++fn element(name: &str) -> bool {
++    const NAMES: &[&str] = &[
++        "oMath", "oMathPara", "oMathParaPr", "r", "f", "fPr", "num", "den", "rad", "radPr", "deg", "e", "sSup", "sSupPr", "sSub", "sSubPr", "sSubSup",
++        "sSubSupPr", "sPre", "sPrePr", "sub", "sup", "nary", "naryPr", "func", "funcPr", "fName", "d", "dPr", "m", "mPr", "mr", "mcs", "mc", "mcPr",
++        "acc", "accPr", "bar", "barPr", "box", "boxPr", "borderBox", "borderBoxPr", "groupChr", "groupChrPr", "limLow", "limLowPr", "limUpp",
++        "limUppPr", "lim", "eqArr", "eqArrPr", "phant", "phantPr", "chr", "begChr", "endChr", "sepChr", "pos", "vertJc", "limLoc", "jc", "type",
++        "degHide", "subHide", "supHide", "grow", "count", "mcJc", "baseJc", "maxDist", "objDist", "rSp", "rSpRule", "cGp", "cGpRule", "cSp", "plcHide",
++        "show", "zeroWid", "zeroAsc", "zeroDesc", "transp", "opEmu", "noBreak", "diff", "aln", "hideTop", "hideBot", "hideLeft", "hideRight",
++        "strikeH", "strikeV", "strikeBLTR", "strikeTLBR",
++    ];
++    NAMES.contains(&name)
++}
++
++/// The elements whose group holds a value, not structure: `{\mchr \u8721 ?}` is `m:chr` with
++/// `m:val="∑"`.
++fn is_value(name: &str) -> bool {
++    !matches!(
++        name,
++        "oMath" | "oMathPara" | "oMathParaPr" | "r" | "f" | "fPr" | "num" | "den" | "rad" | "radPr" | "deg" | "e" | "sSup" | "sSupPr" | "sSub" | "sSubPr"
++            | "sSubSup" | "sSubSupPr" | "sPre" | "sPrePr" | "sub" | "sup" | "nary" | "naryPr" | "func" | "funcPr" | "fName" | "d" | "dPr" | "m" | "mPr"
++            | "mr" | "mcs" | "mc" | "mcPr" | "acc" | "accPr" | "bar" | "barPr" | "box" | "boxPr" | "borderBox" | "borderBoxPr" | "groupChr" | "groupChrPr"
++            | "limLow" | "limLowPr" | "limUpp" | "limUppPr" | "lim" | "eqArr" | "eqArrPr" | "phant" | "phantPr"
++    )
++}
++
++fn escape(text: &str, out: &mut String) {
++    for c in text.chars() {
++        match c {
++            '&' => out.push_str("&amp;"),
++            '<' => out.push_str("&lt;"),
++            '>' => out.push_str("&gt;"),
++            '"' => out.push_str("&quot;"),
++            // Not XML characters.
++            c if (c as u32) < 0x20 && !matches!(c, '\t' | '\n' | '\r') => {}
++            c => out.push(c),
++        }
++    }
++}
++
++/// One `oMath` group as OMML text.
++fn omml(math: &Group) -> Option<String> {
++    let mut out = String::from("<m:oMath xmlns:m=\"http://schemas.openxmlformats.org/officeDocument/2006/math\">");
++    for child in &math.children {
++        write(child, &mut out);
++    }
++    out.push_str("</m:oMath>");
++    Some(out)
++}
++
++fn write(g: &Group, out: &mut String) {
++    match g.name.as_str() {
++        "r" => {
++            out.push_str("<m:r>");
++            let script = match g.script {
++                Some(1) => Some("script"),
++                Some(2) => Some("fraktur"),
++                Some(3) => Some("double-struck"),
++                Some(4) => Some("sans-serif"),
++                Some(5) => Some("monospace"),
++                _ => None,
++            };
++            let style = match g.style {
++                Some(0) => Some("p"),
++                Some(1) => Some("b"),
++                Some(3) => Some("bi"),
++                _ => None,
++            };
++            if g.normal || script.is_some() || style.is_some() {
++                out.push_str("<m:rPr>");
++                if g.normal {
++                    out.push_str("<m:nor/>");
++                }
++                if let Some(v) = script {
++                    out.push_str(&format!("<m:scr m:val=\"{v}\"/>"));
++                }
++                if let Some(v) = style {
++                    out.push_str(&format!("<m:sty m:val=\"{v}\"/>"));
++                }
++                out.push_str("</m:rPr>");
++            }
++            out.push_str("<m:t xml:space=\"preserve\">");
++            escape(&g.text, out);
++            out.push_str("</m:t></m:r>");
++        }
++        name if is_value(name) => {
++            let value = g.text.trim();
++            out.push_str(&format!("<m:{name}"));
++            if !value.is_empty() {
++                out.push_str(" m:val=\"");
++                escape(value, out);
++                out.push('"');
++            }
++            out.push_str("/>");
++        }
++        name => {
++            out.push_str(&format!("<m:{name}>"));
++            for child in &g.children {
++                write(child, out);
++            }
++            out.push_str(&format!("</m:{name}>"));
++        }
++    }
++}
+--- upstream/src/doc/parse.rs
++++ xxun/src/doc/parse.rs
+@@ -32,6 +32,27 @@
+ /// `marks`: also read footnotes, endnotes and comments (as place markers in the flow's text, for
+ /// [`import`] to turn into objects), and drawing shapes and text boxes; without it they are
+ /// skipped.
++/// LOCAL CHANGE (xxun S40). Where the group that is open at `from` closes: the index of its
++/// brace, or the end of the input. A brace after a backslash is a character, not a group.
++fn group_end(bytes: &[u8], from: usize) -> usize {
++    let (mut i, mut open) = (from, 1usize);
++    while let Some(&c) = bytes.get(i) {
++        match c {
++            b'\\' => i += 1,
++            b'{' => open += 1,
++            b'}' => {
++                open -= 1;
++                if open == 0 {
++                    return i;
++                }
++            }
++            _ => {}
++        }
++        i += 1;
++    }
++    bytes.len()
++}
++
+ fn parse_full(bytes: &[u8], marks: bool) -> Result<Parsed, String> {
+     let start = bytes.iter().position(|b| !b.is_ascii_whitespace()).unwrap_or(0);
+     if !bytes.get(start..).is_some_and(|b| b.starts_with(b"{\\rtf")) {
+@@ -121,6 +142,16 @@
+                         first_in_group = false;
+                         continue;
+                     }
++                    // LOCAL CHANGE (xxun S40): an equation is read whole, out of the group it is
++                    // in, and the reader goes on at that group's closing brace.
++                    if word == "mmath" && r.st.dest == Dest::Body {
++                        let end = group_end(bytes, i);
++                        r.math(bytes.get(i..end).unwrap_or_default());
++                        i = end;
++                        first_in_group = false;
++                        starred = false;
++                        continue;
++                    }
+                     r.word(word, param, starred, first_in_group);
+                     first_in_group = false;
+                     starred = false;
+--- upstream/src/doc/reader.rs
++++ xxun/src/doc/reader.rs
+@@ -455,6 +455,17 @@
+         if p.kind == Kind::Normal && p.inlines.is_empty() && self.rule_pending {
+             p.kind = Kind::Rule;
+         }
++        // LOCAL CHANGE (xxun S41). An empty paragraph is as tall as its mark, and the mark has
++        // the character formatting in effect at `\\par`. A file made from a PDF spaces its page
++        // with empty paragraphs whose marks are 1 pt or 24 pt; with the mark unread they were all
++        // the default size, and every page began some points low (defects-2026-12-03, 3).
++        if p.inlines.is_empty() && p.kind == Kind::Normal && (self.st.fmt.size.is_some() || self.st.fmt.font.is_some()) {
++            p.mark = Some(Box::new(craft_wordmodel::props::CharProps {
++                size: self.st.fmt.size,
++                font: self.st.fmt.font.as_deref().map(str::to_string),
++                ..Default::default()
++            }));
++        }
+         self.rule_pending = false;
+         let c = &self.st.chg_p;
+         if let Some(old) = &c.old {
+--- upstream/src/doc/styles.rs
++++ xxun/src/doc/styles.rs
+@@ -101,7 +101,19 @@
+             // The level's start number and label (#2085); a level without level text keeps none.
+             let start = level.map_or(1, |l| l.start);
+             let label = level.and_then(ListLevel::label);
+-            p.list = Some(ListInfo { ordered, level: lv, start, label, ..Default::default() });
++            // LOCAL CHANGE (xxun S40). Two things the file says and this did not carry:
++            //
++            // - A level that shows nothing — `\levelnfc255` with an empty level text — is how
++            //   LibreOffice writes the outline its headings sit in. Its paragraphs have no mark;
++            //   read as a list they got a bullet each, and joined the list after them.
++            // - Which list a paragraph is in (`\ls`). Without it consecutive items of different
++            //   lists were one list, and a list resumed after a plain paragraph started again
++            //   at 1 where the file continues the count.
++            let silent = level.is_some_and(|l| l.format == craft_wordmodel::section::NumFormat::None && l.word_text().is_empty());
++            if !silent {
++                let list = u32::try_from(ls).ok().filter(|n| *n > 0 && list.is_some()).unwrap_or(0);
++                p.list = Some(ListInfo { ordered, level: lv, start, label, list });
++            }
+         }
+         p
+     }
+--- upstream/src/doc/tests.rs
++++ xxun/src/doc/tests.rs
+@@ -2276,8 +2276,9 @@
+     assert_eq!(
+         got,
+         [
+-            ("numbered".to_owned(), ListInfo { ordered: true, level: 0, start: 1, ..Default::default() }),
+-            ("bulleted".to_owned(), ListInfo { ordered: false, level: 1, start: 1, ..Default::default() }),
++            // LOCAL CHANGE (xxun S40): the items say which list they are in (`\\ls1`).
++            ("numbered".to_owned(), ListInfo { ordered: true, level: 0, start: 1, list: 1, ..Default::default() }),
++            ("bulleted".to_owned(), ListInfo { ordered: false, level: 1, start: 1, list: 1, ..Default::default() }),
+             ("unknown list".to_owned(), ListInfo { ordered: false, level: 0, start: 1, ..Default::default() }),
+         ]
+     );
+--- upstream/src/doc/tests_xxun.rs
++++ xxun/src/doc/tests_xxun.rs
+@@ -0,0 +1,109 @@
++//! LOCAL CHANGE (xxun S40). Tests of xxun's changes to this reader.
++
++use super::*;
++
++fn paras(rtf: &[u8]) -> Vec<Para> {
++    parse(rtf).expect("reads").blocks.into_iter().filter_map(|b| if let FBlock::Para(p) = b { Some(p) } else { None }).collect()
++}
++
++const LISTS: &str = r"{\rtf1\ansi{\*\listtable
++{\list\listtemplateid1{\listlevel\levelnfc255\levelstartat1{\leveltext \'00;}{\levelnumbers;}}{\listlevel\levelnfc255\levelstartat1{\leveltext \'00;}{\levelnumbers;}}\listid1}
++{\list\listtemplateid2{\listlevel\levelnfc0\levelstartat1{\leveltext \'02\'00.;}{\levelnumbers\'01;}}{\listlevel\levelnfc4\levelstartat1{\leveltext \'02\'01);}{\levelnumbers\'01;}}\listid2}
++{\list\listtemplateid3{\listlevel\levelnfc23\levelstartat1{\leveltext \'01\u8226 ?;}{\levelnumbers;}}\listid3}}
++{\listoverridetable{\listoverride\listid1\listoverridecount0\ls1}{\listoverride\listid2\listoverridecount0\ls2}{\listoverride\listid3\listoverridecount0\ls3}}
++\pard\outlinelevel0\ilvl0\ls1 Heading\par
++\pard\ilvl0\ls2 One\par
++\pard\ilvl1\ls2 Sub\par
++\pard Plain between\par
++\pard\ilvl0\ls2 Two\par
++\pard\ilvl0\ls3 Dot\par
++\pard\ilvl0\ls9 No such list\par}";
++
++/// A level that shows nothing gives its paragraphs no list at all (LibreOffice's outline, which
++/// its headings are in); a paragraph says which list it is in, so a list goes on after a plain
++/// paragraph and the list after it is another one.
++#[test]
++fn lists_keep_their_identity_and_a_silent_list_has_no_mark() {
++    use craft_wordmodel::section::NumFormat;
++    let p = paras(LISTS.as_bytes());
++    let list = |i: usize| p[i].list;
++    assert_eq!(p[0].text(), "Heading");
++    assert!(list(0).is_none(), "the heading is in no list: {:?}", list(0));
++    let (one, sub, two, dot) = (list(1).unwrap(), list(2).unwrap(), list(4).unwrap(), list(5).unwrap());
++    assert!(list(3).is_none());
++    assert_eq!((one.list, sub.list, two.list), (2, 2, 2), "one list, before and after the plain paragraph");
++    assert_eq!((one.level, sub.level), (0, 1));
++    assert!(one.ordered && sub.ordered && !dot.ordered);
++    assert_eq!(sub.label.map(|l| (l.format, l.suffix.as_str().to_string())), Some((NumFormat::LowerLetter, ")".to_string())));
++    assert_eq!(dot.list, 3, "another list");
++    // A list the file does not define: an item still, of no stated list.
++    assert_eq!(list(6).map(|l| l.list), Some(0));
++}
++
++const MATH: &str = r"{\rtf1\ansi\ansicpg1252\deff0{\fonttbl{\f0 Cambria Math;}}
++\pard The roots are {\mmath{\*\moMath{\rtlch\fcs1 \af0 \ltrch\fcs0 \f0\insrsid1 }{\mr\mscr0\msty2 x}{\mr\mscr0\msty2 =}{\mf{\mfPr{\mctrlPr\f0 }}{\mnum{\mr\mscr0\msty2 -b\'b1}{\mrad{\mradPr{\mdegHide on}{\mctrlPr\f0 }}{\mdeg}{\me{\msSup{\me{\mr\mscr0\msty2 b}}{\msup{\mr\mscr0\msty2 2}}}{\mr\mscr0\msty2 -4ac}}}}{\mden{\mr\mscr0\msty2 2a}}}}{\mmathPict{\*\mmathPr}{\pict\pngblip\picw1\pich1 89504e47}}} for any a.\par
++\pard {\mmath{\*\moMathPara{\moMathParaPr{\mjc centerGroup}}{\*\moMath{\mnary{\mnaryPr{\mchr \u8721 ?}{\mlimLoc undOvr}{\mctrlPr\f0 }}{\msub{\mr\mscr0\msty2 i=1}}{\msup{\mr\mscr0\msty2 n}}{\me{\msSub{\me{\mr\mscr0\msty2 x}}{\msub{\mr\mscr0\msty2 i}}}}}{\mr\mscr0\msty2 =}{\mfunc{\mfName{\mr\mscr0\msty0 sin}}{\me{\md{\mdPr{\mctrlPr\f0 }}{\me{\mr\mscr0\msty2 \u952 ?}}}}}}{\*\moMath{\mr\mnor where }{\mr\mscr0\msty2 \u8722 ?1<x}}}}\par
++\pard A price of $5 or $6 is not math.\par
++\pard Odd: {\mmath{\mwhatever{\mr\msty2 a+\u946 ?}}{\mr\msty2 =c}} kept.\par}";
++
++/// An equation in RTF's math markup is an equation of the document — inline in its sentence, or
++/// each `oMath` of a display paragraph — and no longer nothing. Markup that is not Word's keeps
++/// the characters of its runs as text, and is counted.
++#[test]
++fn rtf_math_is_read_as_equations() {
++    let _ = take_math_not_read();
++    let p = paras(MATH.as_bytes());
++    let equations = |para: &Para| -> Vec<(String, bool)> {
++        para.inlines.iter().filter_map(|i| if let Inline::Equation { linear, display } = i { Some((linear.clone(), *display)) } else { None }).collect()
++    };
++    // Inline: one equation between the two halves of the sentence.
++    let first = equations(&p[0]);
++    assert_eq!(first.len(), 1);
++    assert!(!first[0].1, "inline");
++    let linear = &first[0].0;
++    for part in ["x=", "√", "b^2", "-4ac", "/2a", "±"] {
++        assert!(linear.contains(part), "{part:?} not in {linear:?}");
++    }
++    assert!(p[0].text().starts_with("The roots are ") && p[0].text().ends_with(" for any a."), "{:?}", p[0].text());
++    assert!(!p[0].text().contains("89504e47"), "the fallback picture's data is not text");
++    // Display: both equations of the paragraph, which used to be lost whole.
++    let second = equations(&p[1]);
++    assert_eq!(second.len(), 2, "{second:?}");
++    assert!(second.iter().all(|(_, display)| *display));
++    assert!(second[0].0.contains('∑') && second[0].0.contains("i=1") && second[0].0.contains("sin") && second[0].0.contains('θ'), "{:?}", second[0].0);
++    assert!(second[1].0.contains("where") && second[1].0.contains("−1<x"), "{:?}", second[1].0);
++    // Not math.
++    assert!(equations(&p[2]).is_empty());
++    assert_eq!(p[2].text(), "A price of $5 or $6 is not math.");
++    // Not Word's markup: the characters, as text, and a count.
++    assert!(equations(&p[3]).is_empty());
++    assert_eq!(p[3].text(), "Odd: a+β=c kept.");
++}
++
++#[test]
++fn math_that_cannot_be_rebuilt_is_counted_once() {
++    let _ = take_math_not_read();
++    let _ = paras(MATH.as_bytes());
++    assert_eq!(take_math_not_read(), 1);
++    assert_eq!(take_math_not_read(), 0);
++    // Hostile nesting ends; nothing panics.
++    let deep = format!(r"{{\rtf1 a{{\mmath{}{}}}b\par}}", r"{\*\moMath{\me".repeat(500), "}}".repeat(500));
++    let p = paras(deep.as_bytes());
++    assert!(p[0].text().starts_with('a') && p[0].text().ends_with('b'), "{:?}", p[0].text());
++    let unclosed = br"{\rtf1 a{\mmath{\*\moMath{\mr x".to_vec();
++    let _ = parse(&unclosed);
++}
++
++/// LOCAL CHANGE (xxun S41). An empty paragraph carries the size and font in effect at its
++/// `\par` — its mark's, which is what makes it tall or short — and a paragraph with text does
++/// not need one.
++#[test]
++fn an_empty_paragraphs_mark_keeps_its_size() {
++    let rtf = br"{\rtf1\ansi{\fonttbl{\f0 Times New Roman;}{\f1 Arial;}}\pard\plain\fs21 {\f1\fs2 \par}\pard\plain\fs24 Text\par\pard\plain\par}";
++    let p = paras(rtf);
++    let mark = p[0].mark.as_deref().expect("the empty paragraph has a mark");
++    assert_eq!(mark.size, Some(1.0));
++    assert_eq!(mark.font.as_deref(), Some("Arial"));
++    assert_eq!(p[1].text(), "Text");
++    assert!(p[1].mark.is_none());
++}
+--- upstream/src/doc/text.rs
++++ xxun/src/doc/text.rs
+@@ -213,6 +213,34 @@
+         f
+     }
+ 
++    /// LOCAL CHANGE (xxun S40). The equations of a `\\mmath` group, as the model's equations; one
++    /// that cannot be rebuilt keeps its characters as text and is counted.
++    pub(super) fn math(&mut self, inner: &[u8]) {
++        if self.st.hidden {
++            return;
++        }
++        let read = super::mathrtf::equations(inner).map(|list| {
++            list.into_iter()
++                .map(|(omml, display)| craft_math::omml::read_str(&omml).map(|math| (craft_wordmodel::math::to_linear(&math.nodes), display)))
++                .collect::<Option<Vec<_>>>()
++        });
++        match read.flatten() {
++            Some(list) if list.iter().all(|(linear, _)| !linear.trim().is_empty()) => {
++                for (linear, display) in list {
++                    self.para.inlines.push(Inline::Equation { linear, display });
++                    self.para_has = true;
++                }
++            }
++            _ => {
++                super::MATH_NOT_READ.with(|n| n.set(n.get() + 1));
++                let text = super::mathrtf::plain_text(inner);
++                if !text.is_empty() {
++                    self.text(&text);
++                }
++            }
++        }
++    }
++
+     pub(super) fn text(&mut self, s: &str) {
+         match self.st.dest {
+             Dest::Body => {
+--- upstream/src/doc/word.rs
++++ xxun/src/doc/word.rs
+@@ -15,6 +15,14 @@
+         }
+     }
+ 
++    /// LOCAL CHANGE (xxun S40). Sets a character property the flow's format has no field for;
++    /// the box is dropped again when nothing is left in it.
++    fn char_extra(&mut self, set: impl FnOnce(&mut craft_wordmodel::props::CharProps)) {
++        let mut extra = self.st.fmt.extra.take().unwrap_or_default();
++        set(&mut extra);
++        self.st.fmt.extra = (*extra != craft_wordmodel::props::CharProps::default()).then_some(extra);
++    }
++
+     pub(super) fn word(&mut self, w: &str, p: Option<i32>, starred: bool, first_in_group: bool) {
+         // Every control word ends a multibyte run: the code page it is read in may change here
+         // (`\f`, `\fcharset`, `\cpg`, `\ansicpg`, `\pard`), and `\par` must see the text before it.
+@@ -159,6 +167,19 @@
+                 self.st.fmt.sub = false;
+             }
+             "fs" => self.st.fmt.size = if pv > 0 { Some((pv as f32 / 2.0).clamp(1.0, 1638.0)) } else { None },
++            // LOCAL CHANGE (xxun S40). Character spacing and width, which this reader did not
++            // read. A file made from a PDF tightens nearly every run by a twip or two to make
++            // its lines end where the page's did; without it lines wrap that should not, and a
++            // page that was full runs over (problems/defects-2026-12-03.md, 3).
++            "expndtw" | "expnd" => {
++                let points = if w == "expndtw" { pv as f32 / 20.0 } else { pv as f32 / 4.0 };
++                let spacing = (points != 0.0).then_some(points.clamp(-1584.0, 1584.0));
++                self.char_extra(|c| c.spacing = spacing);
++            }
++            "charscalex" => {
++                let scale = (pv != 100 && pv > 0).then_some((pv as f32).clamp(1.0, 600.0));
++                self.char_extra(|c| c.scale = scale);
++            }
+             "ansicpg" => {
+                 if let Some(cp) = u16::try_from(pv).ok().filter(|cp| crate::codepage::is_text_code_page(*cp)) {
+                     self.ansicpg = cp;
+--- upstream/src/doc.rs
++++ xxun/src/doc.rs
+@@ -46,6 +46,8 @@
+ use crate::date;
+ mod export;
+ mod field;
++// LOCAL CHANGE (xxun S40)
++mod mathrtf;
+ mod parse;
+ mod reader;
+ mod shape;
+@@ -65,8 +67,22 @@
+ #[cfg(test)]
+ use word::hyperlink;
+ 
++thread_local! {
++    /// LOCAL CHANGE (xxun S40): equations met since last asked that could not be rebuilt.
++    static MATH_NOT_READ: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
++}
++
++/// LOCAL CHANGE (xxun S40). How many equations of the files read on this thread since the last
++/// call could not be rebuilt from their RTF markup: their characters were kept as text.
++pub fn take_math_not_read() -> usize {
++    MATH_NOT_READ.with(|n| n.replace(0))
++}
++
+ #[cfg(test)]
+ mod tests;
++// LOCAL CHANGE (xxun S40)
++#[cfg(test)]
++mod tests_xxun;
+ #[cfg(test)]
+ mod tests_fields;
+ #[cfg(test)]
+--- upstream/src/lib.rs
++++ xxun/src/lib.rs
+@@ -15,14 +15,14 @@
+ //! built on the first two layers.
+ //!
+ //! ```
+-//! use craft_rtf::{Block, read, write};
++//! use xxun_rtf::{Block, read, write};
+ //!
+ //! let doc = read(br"{\rtf1\ansi\pard\outlinelevel0 Caf\'e9 {\b \u8364?5}\par}")?;
+ //! let Some(Block::Para(p)) = doc.blocks.first() else { return Ok(()) };
+ //! assert_eq!((p.text().as_str(), p.outline_level), ("Café €5", Some(0)));
+ //! assert!(p.runs[1].fmt.bold);
+ //! assert_eq!(read(write(&doc, "Helvetica").as_bytes())?, doc);
+-//! # Ok::<(), craft_rtf::NotRtf>(())
++//! # Ok::<(), xxun_rtf::NotRtf>(())
+ //! ```
+ 
+ #[cfg(doctest)]
+--- upstream/tests/read_write.rs
++++ xxun/tests/read_write.rs
+@@ -2,7 +2,7 @@
+ //! text import, DeckCraft's outline import and export, PdfCraft's export, and WordCraft's
+ //! reader for code pages and `\u`.
+ 
+-use craft_rtf::{
++use xxun_rtf::{
+     Align, Block, COLUMN_BREAK, Cell, CharFmt, Document, LINE_BREAK, MAX_COLORS, MAX_FONT_NAME, MAX_FONTS, MAX_GROUPS, NotRtf, PAGE_BREAK, Para, Run,
+     Table, VertAlign, read, write,
+ };
+@@ -420,12 +420,12 @@
+ 
+ #[test]
+ fn escaping() {
+-    assert_eq!(craft_rtf::esc("a\\b{c}d\te\nf\u{B}g\u{2028}h"), "a\\\\b\\{c\\}d\\tab e\\line f\\line g\\line h");
+-    assert_eq!(craft_rtf::esc("\u{A0}\u{AD}\u{2011}\u{C}\u{E}\u{1}\r"), "\\~\\-\\_\\page \\column ");
+-    assert_eq!(craft_rtf::esc("é€😀"), "\\u233?\\u8364?\\u-10179?\\u-8704?");
+-    assert_eq!(craft_rtf::esc_font("A;B\n{C}"), "A\\'3bB\\{C\\}");
++    assert_eq!(xxun_rtf::esc("a\\b{c}d\te\nf\u{B}g\u{2028}h"), "a\\\\b\\{c\\}d\\tab e\\line f\\line g\\line h");
++    assert_eq!(xxun_rtf::esc("\u{A0}\u{AD}\u{2011}\u{C}\u{E}\u{1}\r"), "\\~\\-\\_\\page \\column ");
++    assert_eq!(xxun_rtf::esc("é€😀"), "\\u233?\\u8364?\\u-10179?\\u-8704?");
++    assert_eq!(xxun_rtf::esc_font("A;B\n{C}"), "A\\'3bB\\{C\\}");
+     let mut s = String::from("x");
+-    craft_rtf::push_esc(&mut s, "{");
++    xxun_rtf::push_esc(&mut s, "{");
+     assert_eq!(s, "x\\{");
+ }
+ 

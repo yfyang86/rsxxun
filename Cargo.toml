@@ -1,0 +1,143 @@
+[package]
+name = "xxun"
+version = "0.6.0"
+edition = "2024"
+description = "Batch document conversion: doc/rtf->docx, xls->xlsx, ppt->pptx, doc/docx/rtf/xls/ppt/pptx/svg->pdf, ->markdown(+media). Pure Rust, bounded memory, no LibreOffice/Java/OCR. Named for 许逊 (Xu Xun), the Daoist patriarch remembered for 点石成金."
+license = "Apache-2.0"
+authors = ["Yifan Yang"]
+repository = "https://github.com/yfyang86/rsxxun"
+keywords = ["office", "converter", "pdf", "markdown", "docx"]
+categories = ["command-line-utilities", "text-processing", "parser-implementations"]
+rust-version = "1.95"
+
+[[bin]]
+name = "xxun"
+path = "src/main.rs"
+
+[dependencies]
+anydoc = "0.2.4"
+office_oxide = "0.1.17"
+
+# In-process typesetting engine for the PDF pipeline.
+typst = "0.15"
+typst-layout = "0.15"
+# typst's PDF exporter, as xxun's own crate: crates.io's 0.15.1 with four
+# edits for the krilla fork below (crates/xxun-typst-pdf/UPSTREAM.md).
+xxun-typst-pdf = { path = "crates/xxun-typst-pdf", version = "0.15.1" }
+typst-kit = { version = "0.15", features = ["embedded-fonts", "scan-fonts"] }
+typst-assets = { version = "0.15", features = ["fonts"] }
+# A drawing to PDF (Sprints/S35): the SVG reader and the PDF writer the
+# typesetter already brings, named here because xxun now calls them itself.
+# The versions are typst-pdf's; they move with it.
+usvg = "=0.47.0"
+krilla = "=0.8.2"
+krilla-svg = "=0.8.1"
+# Reads a stand-in face (character map, advances) to give it the metrics of
+# the font it stands for (Sprints/S24); already in the tree through typst.
+ttf-parser = "0.25"
+# Font names, stand-ins and Office metrics: xxun's own, without an engine (Sprints/S37).
+xxun-fonts = { path = "crates/xxun-fonts" }
+rxls = { version = "0.1.4", default-features = false, features = ["xlsx"] }
+zip = { version = "9", default-features = false, features = ["deflate"] }
+
+# Accurate-mode engines (`--accurate-mode`), each pinned to one upstream
+# commit: deckcraft reads PowerPoint 97-2003 and renders slides, wordcraft
+# reads Word 97-2003 and writes DOCX, gridcraft reads Excel 97-2003 and
+# writes XLSX. Upstream publishes none of this generation to crates.io, so
+# xxun cannot be published there while it depends on them this way; it
+# builds from a checkout.
+# xxun's PowerPoint 97-2003 reader and its deck PDF writer: forks of
+# deckcraft-ppt and deckcraft-pdf at the commit below, with xxun's changes
+# (UPSTREAM.md and OURS.diff in each). They fill and draw deckcraft's model.
+xxun-ppt = { path = "crates/xxun-ppt", version = "0.19.0" }
+xxun-deck-pdf = { path = "crates/xxun-deck-pdf", version = "0.19.0" }
+deckcraft-pptx = { git = "https://github.com/storytold/deckcraft", rev = "7fbdc085ebfd6ded43abd3d12a87377a7a0fa852" }
+deckcraft-model = { git = "https://github.com/storytold/deckcraft", rev = "7fbdc085ebfd6ded43abd3d12a87377a7a0fa852" }
+deckcraft-render = { git = "https://github.com/storytold/deckcraft", rev = "7fbdc085ebfd6ded43abd3d12a87377a7a0fa852" }
+# deckcraft's font database, named so that xxun can give it a face for the
+# Symbol font where the machine has none (Sprints/S31).
+deckcraft-fonts = { git = "https://github.com/storytold/deckcraft", rev = "7fbdc085ebfd6ded43abd3d12a87377a7a0fa852" }
+# xxun's Word 97-2003 and 6.0/95 reader: a fork of craft-doc-binary
+# (crates/xxun-docbin/UPSTREAM.md). xxun calls it, then upstream's
+# wordcraft-docbin for the step from the shared model to wordcraft's.
+xxun-docbin = { path = "crates/xxun-docbin", version = "0.1.0" }
+wordcraft-doc = { git = "https://github.com/storytold/wordcraft", rev = "bf2be3cad86d6c6a72d604676ab6ff3f0aa9478d" }
+wordcraft-docbin = { git = "https://github.com/storytold/wordcraft", rev = "bf2be3cad86d6c6a72d604676ab6ff3f0aa9478d" }
+wordcraft-docx = { git = "https://github.com/storytold/wordcraft", rev = "bf2be3cad86d6c6a72d604676ab6ff3f0aa9478d" }
+# xxun's RTF reader: a fork of craft-rtf (crates/xxun-rtf/UPSTREAM.md). xxun
+# calls it, then wordcraft-docx for the step from the shared model.
+xxun-rtf = { path = "crates/xxun-rtf", version = "0.1.0", features = ["doc"] }
+# Its layout and PDF export, for Word documents under `pdf --accurate-mode`.
+wordcraft-pdf = { git = "https://github.com/storytold/wordcraft", rev = "bf2be3cad86d6c6a72d604676ab6ff3f0aa9478d" }
+wordcraft-layout = { git = "https://github.com/storytold/wordcraft", rev = "bf2be3cad86d6c6a72d604676ab6ff3f0aa9478d" }
+# wordcraft's font database, named so that xxun can load the machine's CJK
+# faces into it before a page is laid out (Sprints/S15).
+wordcraft-fonts = { git = "https://github.com/storytold/wordcraft", rev = "bf2be3cad86d6c6a72d604676ab6ff3f0aa9478d" }
+gridcraft-xlsx = { git = "https://github.com/storytold/gridcraft", rev = "1b92ec071e407895f4245b238bf4063ef1efdb68" }
+# Its model and number formats, for the common IR: what a cell shows.
+gridcraft-core = { git = "https://github.com/storytold/gridcraft", rev = "1b92ec071e407895f4245b238bf4063ef1efdb68" }
+gridcraft-model = { git = "https://github.com/storytold/gridcraft", rev = "1b92ec071e407895f4245b238bf4063ef1efdb68" }
+gridcraft-numfmt = { git = "https://github.com/storytold/gridcraft", rev = "1b92ec071e407895f4245b238bf4063ef1efdb68" }
+# Its print path, for workbooks under `pdf`: page setup, page breaks,
+# headers and footers, and the PDF writer.
+gridcraft-engine = { git = "https://github.com/storytold/gridcraft", rev = "1b92ec071e407895f4245b238bf4063ef1efdb68" }
+# The engine's PDF writer, named so that xxun can give it the fonts of the
+# machine for the scripts the standard PDF fonts lack (Sprints/S13).
+gridcraft-pdf = { git = "https://github.com/storytold/gridcraft", rev = "1b92ec071e407895f4245b238bf4063ef1efdb68" }
+# The reader under gridcraft's `.xls` import, at the commit gridcraft pins:
+# it reads comments, pictures, conditional formats and the autofilter, which
+# gridcraft's adapter does not pass on (pipeline/xls_objects.rs, Sprints/S05).
+craft-xls = { git = "https://github.com/storytold/craft-libs", rev = "3b8e426a260695af840a2cd79a064d40778f939e" }
+
+clap = { version = "4", features = ["derive"] }
+anyhow = "1"
+blake3 = "1"
+log = "0.4"
+# The common IR is serialised to JSON for agents and databases.
+serde = { version = "1", features = ["derive"] }
+serde_json = { version = "1", features = ["raw_value"] }
+# Resident memory of the process, for the task pool's drop-back ladder.
+memory-stats = "1"
+
+[dev-dependencies]
+pulldown-cmark = "0.13"
+tempfile = "3"
+# The decoders of East Asian code pages, held against Microsoft's own
+# tables (tests/codepages.rs); the readers use it through craft-codepage.
+encoding_rs = "0.8"
+
+# Two substitutions remain, and neither holds a "vendored" copy.
+#
+# 1. `krilla`. deckcraft swaps the PDF backend for storytold's fork through
+#    a `[patch.crates-io]` in its own workspace. Cargo honours patches only
+#    in the top-level workspace, so a crate that depends on deckcraft must
+#    repeat it; without it craft-pdf does not compile. It is upstream's code
+#    at upstream's address. (xxun's typst PDF exporter is built against the
+#    same fork: crates/xxun-typst-pdf.)
+[patch.crates-io]
+krilla = { git = "https://github.com/storytold/craft-libs", rev = "63196e66f3033a6623eb629af95a104d26986725", version = "=0.8.2" }
+
+# 2. `gridcraft-pdf`: the one fork that is still substituted under the
+#    upstream name. xxun does not call it to print a workbook: upstream's
+#    gridcraft-engine does, and xxun's changes (embedded glyphs, a
+#    workbook's own text faces) are in what the engine calls. Freeing it
+#    would mean forking the engine. crates/xxun-sheet-pdf/UPSTREAM.md.
+[patch."https://github.com/storytold/gridcraft"]
+gridcraft-pdf = { path = "crates/xxun-sheet-pdf" }
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+
+# xxun's own crates. The forks keep the tests they came with, beside the
+# tests of xxun's changes:
+#   cargo test --release -p xxun-docbin
+#   cargo test --release -p xxun-rtf --features doc
+#   cargo test --release -p xxun-ppt
+#   cargo test --release -p xxun-deck-pdf
+#   cargo test --release -p gridcraft-pdf      (crates/xxun-sheet-pdf)
+#   cargo test --release -p xxun-typst-pdf
+# (`cargo build` and `cargo test` without -p are the xxun package alone.)
+[workspace]
+members = [".", "crates/xxun-fonts", "crates/xxun-docbin", "crates/xxun-rtf", "crates/xxun-ppt", "crates/xxun-deck-pdf", "crates/xxun-sheet-pdf", "crates/xxun-typst-pdf"]
+default-members = ["."]

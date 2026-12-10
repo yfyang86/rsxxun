@@ -1,0 +1,23 @@
+[package]
+name = "gridcraft-pdf"
+version = "0.19.1"
+edition = "2024"
+license = "MIT OR Apache-2.0"
+rust-version = "1.95"
+description = "GridCraft PDF 1.7 writer with shaped Arabic text, vector drawing and RGBA images"
+readme = "README.md"
+
+# storytold/gridcraft at 1b92ec07, crates/pdf, with the local changes listed
+# in LOCAL-CHANGES.md (Sprints/S13: text outside Windows-1252 is drawn with
+# glyphs embedded from a font of the machine). The crates it builds on stay
+# upstream's, at the commits gridcraft's workspace pins.
+[dependencies]
+craft-pdf = { git = "https://github.com/storytold/craft-libs", rev = "ff142b3ad58aa7306676749428f4f2f9b277b5dd", version = "0.1.0", default-features = false }
+craft-stream-codecs = { git = "https://github.com/storytold/craft-libs", rev = "f7e0d7fd5577e102b4634bcbe062e649eb68165f", version = "0.1.0" }
+harfrust = "=0.12.0"
+skrifa = { version = "0.44", default-features = false, features = ["std"] }
+unicode-bidi = "=0.3.18"
+
+[build-dependencies]
+sha2 = { version = "0.11", default-features = false }
+skrifa = { version = "0.44", default-features = false, features = ["std"] }

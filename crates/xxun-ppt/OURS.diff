@@ -1,0 +1,1352 @@
+--- upstream/src/convert.rs
++++ xxun/src/convert.rs
+@@ -10,6 +10,7 @@
+ 
+ use deckcraft_color::{ColorTransform, Rgba, SchemeSlot};
+ use deckcraft_model::style::{Dash, LineCap, LineEnd, LineJoin, PictureFill, PictureMode, Shadow};
++use deckcraft_model::text::{Action, Hyperlink};
+ use deckcraft_model::text::{Align, Anchor as TextAnchor, AutoFit, BodyProps, Bullet, LevelStyle, ListStyle, ParaProps, RunKind, Spacing, TabStop};
+ use deckcraft_model::{
+     Background, ColorRef, Effects, Fill, Layout, LayoutId, LayoutType, Line, MediaId, Paragraph, PhType, Placeholder, Presentation, Run, RunProps,
+@@ -83,9 +84,20 @@
+     /// (`hspMaster`). Keyed by master too, so a shape id repeated in another master can't replace
+     /// this master's shape.
+     master_props: HashMap<(u32, u32), Props<'a>>,
++    /// LOCAL CHANGE (xxun S07): the document's hyperlink list, the id each slide of the file gets
++    /// in the presentation (a link to a slide is read before that slide is), the ids already
++    /// given, and the shapes that show an embedded object with the object's id.
++    links: HashMap<u32, doc::ExLink>,
++    slide_ids: HashMap<u32, SlideId>,
++    /// The slides' ids in the file, in the order of the show.
++    slide_order: Vec<u32>,
++    slide_ids_used: std::collections::HashSet<u32>,
++    objects: Vec<(ShapeId, u32)>,
+ }
+ 
+-pub fn convert<'a>(d: &Doc<'a>, pictures: &'a [u8]) -> Presentation {
++/// The presentation, and for each shape that shows an embedded object the id of that object in the
++/// document's list ([`doc::embedded_objects`]).
++pub fn convert_with_objects<'a>(d: &Doc<'a>, pictures: &'a [u8]) -> (Presentation, Vec<(ShapeId, u32)>) {
+     let atom = d.document_atom();
+     let side =
+         |v: Option<i32>, fallback: f64| v.map(|v| f64::from(v) / MU).filter(|v| v.is_finite() && *v >= 1.0 && *v <= 56.0 * 72.0).unwrap_or(fallback);
+@@ -104,6 +116,11 @@
+         numbering: doc::outline_numbering(&d.document),
+         defaults: draw::default_props(dgg),
+         master_props: HashMap::new(),
++        links: doc::hyperlinks(&d.document),
++        slide_ids: HashMap::new(),
++        slide_order: Vec::new(),
++        slide_ids_used: std::collections::HashSet::new(),
++        objects: Vec::new(),
+     };
+     let environment = d.document.child(rt::ENVIRONMENT);
+     if let Some(hf) = doc::headers_footers(&d.document) {
+@@ -144,15 +161,137 @@
+             notes_of.entry(id).or_insert(i);
+         }
+     }
++    // LOCAL CHANGE (xxun S07): every slide has its id before any is read, so that a link on one
++    // slide can name a later one. Only when the deck has links: the ids of a deck without any
++    // stay as they were.
++    if !cx.links.is_empty() {
++        for s in d.slides.iter().filter(|s| s.rec.kind == rt::SLIDE) {
++            cx.slide_order.push(s.slide_id);
++            if !cx.slide_ids.contains_key(&s.slide_id)
++                && let Some(id) = cx.alloc()
++            {
++                cx.slide_ids.insert(s.slide_id, SlideId(id));
++            }
++        }
++    }
+     for s in &d.slides {
+         if s.rec.kind != rt::SLIDE {
+             continue;
+         }
+-        if let Some(slide) = cx.slide(d, s, &masters, &notes_of) {
++        if let Some(mut slide) = cx.slide(d, s, &masters, &notes_of) {
++            // LOCAL CHANGE (xxun S28): what PowerPoint itself writes when it saves the deck
++            // as .pptx: the title at index 0, the slide's number in its number box.
++            index_placeholders(&mut slide.shapes);
++            let number = cx.p.first_slide_number as usize + cx.p.slides.len();
++            number_fields(&mut slide.shapes, &number.to_string());
+             cx.p.slides.push(Arc::new(slide));
+         }
+     }
+-    cx.p
++    // A link to a slide that was not read (its objects are damaged) would point nowhere.
++    let read: std::collections::HashSet<SlideId> = cx.p.slides.iter().map(|s| s.id).collect();
++    if cx.slide_ids.values().any(|id| !read.contains(id)) {
++        for slide in &mut cx.p.slides {
++            unlink_missing(&mut Arc::make_mut(slide).shapes, &read);
++        }
++    }
++    (cx.p, cx.objects)
++}
++
++thread_local! {
++    /// LOCAL CHANGE (xxun S39): text blocks found outside a drawing and placed, since last asked.
++    static PLACED_LOOSE: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
++}
++
++/// LOCAL CHANGE (xxun S39). How many text blocks the files read on this thread since the last call
++/// held outside a drawing and were placed on their slide or as its notes.
++pub fn take_placed_loose_text() -> usize {
++    PLACED_LOOSE.with(|n| n.replace(0))
++}
++
++/// LOCAL CHANGE (xxun S39). The text blocks that are direct children of a slide or notes
++/// container: a `TextHeaderAtom` and the records after it, up to the next header.
++fn loose_blocks(rec: &Rec) -> Vec<TextBlock> {
++    let children: Vec<Rec> = rec.children().collect();
++    children
++        .iter()
++        .enumerate()
++        .filter(|(_, r)| r.kind == rt::TEXT_HEADER)
++        .filter_map(|(i, _)| text::read_block(children[i..].iter().copied()))
++        .filter(|b| b.chars.iter().any(|&c| c > 0x20))
++        .collect()
++}
++
++/// LOCAL CHANGE (xxun S39). Whether a shape, or one inside it, holds text.
++fn has_text(shape: &Shape) -> bool {
++    shape.text.as_ref().is_some_and(|t| t.paragraphs.iter().any(|p| p.runs.iter().any(|r| !r.text.trim().is_empty())))
++        || match &shape.kind {
++            ShapeKind::Group { children, .. } => children.iter().any(has_text),
++            _ => false,
++        }
++}
++
++/// LOCAL CHANGE (xxun S28). A placeholder a slide does not tie to a place of its layout has
++/// position −1 in the file, and came out as index 4294967295. PowerPoint's own .pptx of such a
++/// slide gives the title index 0 — where a reader looks for a slide's title — and numbers the
++/// others from 1 in their order.
++fn index_placeholders(shapes: &mut [Shape]) {
++    let mut used: std::collections::HashSet<u32> = shapes.iter().filter_map(|s| s.ph.as_ref()).map(|ph| ph.idx).filter(|idx| *idx != u32::MAX).collect();
++    let mut next = 1u32;
++    for shape in shapes {
++        let Some(ph) = shape.ph.as_mut().filter(|ph| ph.idx == u32::MAX) else { continue };
++        if matches!(ph.kind, PhType::Title | PhType::CtrTitle) && used.insert(0) {
++            ph.idx = 0;
++            continue;
++        }
++        while used.contains(&next) {
++            next += 1;
++        }
++        ph.idx = next;
++        used.insert(next);
++    }
++}
++
++/// LOCAL CHANGE (xxun S28). The text of a slide's slide-number fields: the number, as the
++/// application shows it and stores it in a .pptx (a master's keeps the `‹#›` it shows there).
++fn number_fields(shapes: &mut [Shape], number: &str) {
++    for shape in shapes {
++        if let Some(text) = shape.text.as_mut() {
++            for run in text.paragraphs.iter_mut().flat_map(|p| p.runs.iter_mut()) {
++                if matches!(&run.kind, RunKind::Field { field } if field == "slidenum") {
++                    run.text = number.to_string();
++                }
++            }
++        }
++        if let ShapeKind::Group { children, .. } = &mut shape.kind {
++            number_fields(children, number);
++        }
++    }
++}
++
++/// Drop the links to slides that are not in the presentation.
++fn unlink_missing(shapes: &mut [Shape], read: &std::collections::HashSet<SlideId>) {
++    let gone = |link: &Option<Hyperlink>| matches!(link, Some(Hyperlink { action: Action::Slide { slide }, .. }) if !read.contains(slide));
++    for shape in shapes {
++        if gone(&shape.click) {
++            shape.click = None;
++        }
++        if gone(&shape.hover) {
++            shape.hover = None;
++        }
++        if let Some(text) = &mut shape.text {
++            for run in text.paragraphs.iter_mut().flat_map(|p| p.runs.iter_mut()) {
++                if gone(&run.props.link) {
++                    run.props.link = None;
++                }
++                if gone(&run.props.hover) {
++                    run.props.hover = None;
++                }
++            }
++        }
++        if let ShapeKind::Group { children, .. } = &mut shape.kind {
++            unlink_missing(children, read);
++        }
++    }
+ }
+ 
+ /// A converted master: where it went and what its slides inherit.
+@@ -335,7 +474,11 @@
+             let m = self.p.masters.get(index)?;
+             m.layouts.iter().find(|l| l.kind == kind).or_else(|| m.layouts.first()).map(|l| l.id)
+         })?;
+-        let id = SlideId(self.alloc()?);
++        // LOCAL CHANGE (xxun S07): the id set aside for this slide, once.
++        let id = match self.slide_ids.get(&s.slide_id) {
++            Some(id) if self.slide_ids_used.insert(s.slide_id) => *id,
++            _ => SlideId(self.alloc()?),
++        };
+         let drawing = draw::drawing(&s.rec);
+         // The n-th outline block of a text type takes the n-th numbering entry for that type.
+         let mut seen: HashMap<u32, usize> = HashMap::new();
+@@ -353,6 +496,27 @@
+         let scope = Scope { scheme, styles: &styles, outline: &s.outline, numbering: &numbering, master: false, masters: ids };
+         let background = if atom.follow_master_background { None } else { drawing.background.as_ref().and_then(|b| self.background(b, &scope)) };
+         let mut shapes: Vec<Shape> = drawing.shapes.iter().filter_map(|r| self.shape(r, &scope, 0, TOP)).collect();
++        // LOCAL CHANGE (xxun S39): a slide with no text in its drawing whose container holds text
++        // records directly (a file not written by PowerPoint) shows that text: the title blocks as
++        // the title, the rest as the body, where the layout puts them.
++        if !shapes.iter().any(has_text) {
++            let (titles, bodies): (Vec<TextBlock>, Vec<TextBlock>) =
++                loose_blocks(&s.rec).into_iter().filter(|b| b.text_type != ty::NOTES).partition(|b| matches!(b.text_type, ty::TITLE | ty::CENTER_TITLE));
++            for (kind, name, blocks) in [(PhType::Title, "Title", titles), (PhType::Body, "Text Placeholder", bodies)] {
++                if blocks.is_empty() {
++                    continue;
++                }
++                let props = no_fill_no_line();
++                let mut body = self.text_body(&blocks[0], &scope, &props);
++                for block in &blocks[1..] {
++                    body.paragraphs.extend(self.paragraphs(block, &scope));
++                }
++                body.body = BodyProps::default();
++                let Some(id) = self.alloc() else { break };
++                PLACED_LOOSE.with(|n| n.set(n.get() + blocks.len()));
++                shapes.push(Shape { id: ShapeId(id), name: name.into(), ph: Some(Placeholder { kind, ..Default::default() }), text: Some(body), ..Default::default() });
++            }
++        }
+         // The slide's own headers and footers, else the document's for every slide.
+         if let Some(hf) = doc::headers_footers(&s.rec).or_else(|| doc::headers_footers(&d.document)) {
+             self.footers(&mut shapes, &hf);
+@@ -417,6 +581,13 @@
+                 return body;
+             }
+         }
++        // LOCAL CHANGE (xxun S39): notes held as text records of the notes container itself.
++        if let Some(block) = loose_blocks(&n.rec).into_iter().next() {
++            let mut body = self.text_body(&block, &scope, &no_fill_no_line());
++            body.body = BodyProps::default();
++            PLACED_LOOSE.with(|n| n.set(n.get() + 1));
++            return body;
++        }
+         TextBody::default()
+     }
+ 
+@@ -462,11 +633,29 @@
+             hidden: props.flag(prop::GROUP_BOOLS, 1).unwrap_or(false),
+             ..Default::default()
+         };
++        // LOCAL CHANGE (xxun S07): the shape's own link, and the embedded object it shows.
++        s.click = raw.click.and_then(|link| self.hyperlink(&link));
++        s.hover = raw.hover.and_then(|link| self.hyperlink(&link));
++        if let Some(object) = raw.ex_obj {
++            self.objects.push((s.id, object));
++        }
+         if raw.is_group {
+             // Children are placed in slide points; the group's child space is its own box.
+             let at = s.xfrm.unwrap_or_default();
+             let inner = Map::into_group(&at, &raw.group_rect.unwrap_or(anchor));
+             let children = raw.children.iter().filter_map(|c| self.shape(c, scope, depth + 1, inner)).collect();
++            // LOCAL CHANGE (xxun S02): a group the file marks as a table is one, when its
++            // cells tile a grid; otherwise it stays the group it is drawn as.
++            let children: Vec<Shape> = children;
++            if raw.props.get(prop::TABLE_PROPS).is_some_and(|v| v & 1 != 0)
++                && let Some(table) = crate::table::table_of(&children)
++            {
++                if s.name == "Group" {
++                    s.name = "Table".into();
++                }
++                s.kind = ShapeKind::Table(table);
++                return Some(s);
++            }
+             let child = Xfrm::new(at.x, at.y, at.w, at.h);
+             s.kind = ShapeKind::Group { children, child };
+             return Some(s);
+@@ -693,6 +882,11 @@
+                 .and_then(|r| text::read_block(r.clone()))
+                 .map(|mut b| {
+                     b.outline_index = Some(i as usize);
++                    // LOCAL CHANGE (xxun S07): the ranges of linked text can stand with the
++                    // reference, in the shape, while the text is in the slide list.
++                    if b.links.is_empty() {
++                        b.links = own.links.clone();
++                    }
+                     b
+                 })
+                 .or(Some(own)),
+@@ -743,6 +937,13 @@
+         // run, break and field made text with many runs quadratic: 1M one-character runs, about 10 MB
+         // of file, took minutes.
+         let run_at = |starts: &[usize], i: usize| starts.partition_point(|&s| s <= i).checked_sub(1);
++        // LOCAL CHANGE (xxun S07): the linked ranges, by where they start, each with what it
++        // does; a run ends where a range starts or ends.
++        let mut links: Vec<(usize, usize, bool, Hyperlink)> =
++            block.links.iter().filter_map(|(b, e, l)| Some((*b as usize, *e as usize, l.hover, self.hyperlink(l)?))).collect();
++        links.sort_by_key(|l| l.0);
++        let link_at = |i: usize, hover: bool| links.iter().take_while(|l| l.0 <= i).find(|l| l.2 == hover && i < l.1).map(|l| l.3.clone());
++        let link_edge = |i: usize| links.iter().flat_map(|l| [l.0, l.1]).filter(|&edge| edge > i).min();
+         let mut out = vec![];
+         let mut start = 0usize;
+         loop {
+@@ -785,7 +986,19 @@
+             }
+             let mut i = start;
+             while i < end {
+-                let props = self.run_props(&cf_at(i), &scope.scheme);
++                let mut props = self.run_props(&cf_at(i), &scope.scheme);
++                if !links.is_empty() {
++                    props.link = link_at(i, false);
++                    props.hover = link_at(i, true);
++                    // LOCAL CHANGE (xxun S15): a link's text is stored with a colour and an
++                    // underline of its own, and PowerPoint draws neither: linked text takes
++                    // the colour scheme's link colour and is underlined. Left unset, the
++                    // model, the renderer and the .pptx all say the same.
++                    if props.link.is_some() {
++                        props.fill = None;
++                        props.underline = None;
++                    }
++                }
+                 let c = chars.get(i).copied().unwrap_or(0);
+                 if let Some(k) = fields.get(&i) {
+                     let field = match k {
+@@ -807,6 +1020,7 @@
+                 }
+                 // A text run: up to the next format change, field, break or the paragraph's end.
+                 let next_change = char_starts.get(char_starts.partition_point(|&s| s <= i)).copied().unwrap_or(end).min(end);
++                let next_change = link_edge(i).map_or(next_change, |edge| edge.min(next_change));
+                 let mut j = i;
+                 while j < next_change && !fields.contains_key(&j) && chars.get(j) != Some(&0x0B) {
+                     j += 1;
+@@ -827,6 +1041,41 @@
+         out
+     }
+ 
++    /// LOCAL CHANGE (xxun S07). What an action of the file is in the model: a jump within the
++    /// show, a link to a slide (the document's list gives `"slide id,number,title"` as the place),
++    /// or an address. `None` for what is not a link (a sound, a program, an OLE verb) and for a
++    /// link the list does not have.
++    fn hyperlink(&self, link: &text::LinkRef) -> Option<Hyperlink> {
++        let action = match (link.action, link.jump) {
++            (3, 1) => Action::NextSlide,
++            (3, 2) => Action::PreviousSlide,
++            (3, 3) => Action::FirstSlide,
++            (3, 4) => Action::LastSlide,
++            (3, 5) => Action::LastViewed,
++            (3, 6) => Action::EndShow,
++            (4, _) => {
++                let entry = self.links.get(&link.link)?;
++                let target = entry.target.trim();
++                if target.is_empty() {
++                    let slide = entry.location.split(',').next()?.trim().parse::<u32>().ok()?;
++                    Action::Slide { slide: *self.slide_ids.get(&slide)? }
++                } else if let Some(place) = target.strip_prefix('#') {
++                    // A place in this deck with no file before it. LibreOffice writes a link to
++                    // a slide so: `#Slide 3`, the third of the show. Any other place (a name
++                    // given to a page) is not one this reader can find.
++                    let number = place.trim().strip_prefix("Slide ")?.trim().parse::<usize>().ok()?;
++                    Action::Slide { slide: *self.slide_ids.get(self.slide_order.get(number.checked_sub(1)?)?)? }
++                } else if entry.location.trim().is_empty() || target.contains('#') {
++                    Action::Url { url: target.to_string() }
++                } else {
++                    Action::Url { url: format!("{target}#{}", entry.location.trim()) }
++                }
++            }
++            _ => return None,
++        };
++        Some(Hyperlink { action, tooltip: String::new(), highlight_click: false, sound: None, stop_sound: false, zoom_return: None })
++    }
++
+     fn run_props(&self, cf: &Cf, scheme: &Scheme) -> RunProps {
+         let font = |i: Option<u16>| i.and_then(|i| self.fonts.get(usize::from(i))).filter(|f| !f.is_empty()).cloned();
+         RunProps {
+@@ -990,7 +1239,13 @@
+     let finite = |v: f64| if v.is_finite() { v } else { 0.0 };
+     let (l, t, r, b) = (finite(a.left * m.sx + m.ox), finite(a.top * m.sy + m.oy), finite(a.right * m.sx + m.ox), finite(a.bottom * m.sy + m.oy));
+     let (mut x, mut y, mut w, mut h) = (l.min(r), t.min(b), (r - l).abs(), (b - t).abs());
+-    let rot = if rot.is_finite() { rot.rem_euclid(360.0) } else { 0.0 };
++    let mut rot = if rot.is_finite() { rot.rem_euclid(360.0) } else { 0.0 };
++    // LOCAL CHANGE (xxun S28): the file turns a shape and then flips it; DrawingML flips and
++    // then turns. For a shape flipped once the two differ by the direction of the turn —
++    // PowerPoint's own .pptx of a .ppt has 270° where the .ppt says 90° and one flip.
++    if flip_h != flip_v {
++        rot = (360.0 - rot).rem_euclid(360.0);
++    }
+     if (45.0..135.0).contains(&rot) || (225.0..315.0).contains(&rot) {
+         let (cx, cy) = (x + w / 2.0, y + h / 2.0);
+         std::mem::swap(&mut w, &mut h);
+@@ -1073,3 +1328,57 @@
+         }
+     }
+ }
++
++// LOCAL CHANGE (xxun S28, tests added in S32 when this crate became a member of xxun's
++// workspace): the three things a deck PowerPoint saved showed.
++#[cfg(test)]
++mod xxun_s28 {
++    use super::*;
++
++    fn placeholder(kind: PhType, idx: u32) -> Shape {
++        Shape { ph: Some(Placeholder { kind, idx, ..Default::default() }), ..Default::default() }
++    }
++
++    #[test]
++    fn a_placeholder_with_no_position_gets_an_index_a_reader_can_use() {
++        // As PowerPoint stores a slide's own placeholders: position -1 on each.
++        let mut shapes = vec![placeholder(PhType::Title, u32::MAX), placeholder(PhType::Body, u32::MAX), Shape::default(), placeholder(PhType::Body, u32::MAX)];
++        index_placeholders(&mut shapes);
++        let idx: Vec<Option<u32>> = shapes.iter().map(|s| s.ph.as_ref().map(|ph| ph.idx)).collect();
++        assert_eq!(idx, [Some(0), Some(1), None, Some(2)], "the title at 0, the others from 1");
++        // Positions the file states are kept, and not given twice.
++        let mut shapes = vec![placeholder(PhType::Body, 1), placeholder(PhType::CtrTitle, u32::MAX), placeholder(PhType::SubTitle, u32::MAX)];
++        index_placeholders(&mut shapes);
++        let idx: Vec<u32> = shapes.iter().filter_map(|s| s.ph.as_ref()).map(|ph| ph.idx).collect();
++        assert_eq!(idx, [1, 0, 2]);
++    }
++
++    #[test]
++    fn a_shape_flipped_once_turns_the_other_way() {
++        let anchor = draw::Anchor { left: 0.0, top: 0.0, right: 100.0, bottom: 40.0 };
++        let map = Map { sx: 1.0, sy: 1.0, ox: 0.0, oy: 0.0 };
++        let rot = |turn: f64, flip_h: bool, flip_v: bool| xfrm(&anchor, map, turn, flip_h, flip_v).rot;
++        assert_eq!(rot(90.0, false, false), 90.0);
++        assert_eq!(rot(90.0, true, false), 270.0, "as PowerPoint's own .pptx of the .ppt says");
++        assert_eq!(rot(90.0, false, true), 270.0);
++        assert_eq!(rot(90.0, true, true), 90.0, "two flips are a half turn: the direction stands");
++        assert_eq!(rot(0.0, true, false), 0.0);
++        assert_eq!(rot(30.0, true, false), 330.0);
++    }
++
++    #[test]
++    fn a_slide_number_field_holds_the_number() {
++        let field = |text: &str, kind: &str| Run { text: text.into(), props: Default::default(), kind: RunKind::Field { field: kind.into() } };
++        let body = |runs: Vec<Run>| TextBody { paragraphs: vec![Paragraph { runs, ..Default::default() }], ..Default::default() };
++        let inner = Shape { text: Some(body(vec![field("‹#›", "slidenum")])), ..Default::default() };
++        let mut shapes = vec![
++            Shape { text: Some(body(vec![field("‹#›", "slidenum"), field("", "datetime1")])), ..Default::default() },
++            Shape { kind: ShapeKind::Group { children: vec![inner], child: Xfrm::new(0.0, 0.0, 1.0, 1.0) }, ..Default::default() },
++        ];
++        number_fields(&mut shapes, "7");
++        let texts = |shape: &Shape| shape.text.as_ref().map(|t| t.paragraphs[0].runs.iter().map(|r| r.text.clone()).collect::<Vec<_>>());
++        assert_eq!(texts(&shapes[0]), Some(vec!["7".to_string(), String::new()]), "the date field is not a number");
++        let ShapeKind::Group { children, .. } = &shapes[1].kind else { panic!() };
++        assert_eq!(texts(&children[0]), Some(vec!["7".to_string()]), "inside a group too");
++    }
++}
+--- upstream/src/doc.rs
++++ xxun/src/doc.rs
+@@ -52,6 +52,17 @@
+     pub const GENERIC_DATE_MC: u16 = 0x0FF8;
+     pub const PLACEHOLDER_ATOM: u16 = 0x0BC3;
+     pub const PERSIST_DIRECTORY: u16 = 0x1772;
++    // LOCAL CHANGE (xxun S07): hyperlinks and embedded objects.
++    pub const EX_OBJ_LIST: u16 = 0x0409;
++    pub const EX_OBJ_REF_ATOM: u16 = 0x0BC1;
++    pub const EX_OLE_OBJ_ATOM: u16 = 0x0FC3;
++    pub const EX_OLE_EMBED: u16 = 0x0FCC;
++    pub const EX_HYPERLINK_ATOM: u16 = 0x0FD3;
++    pub const EX_HYPERLINK: u16 = 0x0FD7;
++    pub const TX_INTERACTIVE_INFO: u16 = 0x0FDF;
++    pub const INTERACTIVE_INFO: u16 = 0x0FF2;
++    pub const INTERACTIVE_INFO_ATOM: u16 = 0x0FF3;
++    pub const EX_OLE_OBJ_STG: u16 = 0x1011;
+     pub const CRYPT_SESSION: u16 = 0x2F14;
+ 
+     pub const DGG_CONTAINER: u16 = 0xF000;
+@@ -98,6 +109,10 @@
+     pub notes: Vec<Listed<'a>>,
+     /// Slides the slide list names but whose objects couldn't be found: what a damaged file lost.
+     pub lost: Vec<String>,
++    /// LOCAL CHANGE (xxun S07): where each persist object starts in `stream`, for the storages of
++    /// embedded objects, which the document names by persist id.
++    pub persist: HashMap<u32, usize>,
++    pub stream: &'a [u8],
+ }
+ 
+ /// Read the structure from the `Current User` and `PowerPoint Document` streams.
+@@ -183,7 +198,7 @@
+     if lookup_kind(&persist, stream, rt::CRYPT_SESSION) {
+         return Err(PptError::Encrypted);
+     }
+-    let mut doc = Doc { document, masters: vec![], slides: vec![], notes: vec![], lost: vec![] };
++    let mut doc = Doc { document, masters: vec![], slides: vec![], notes: vec![], lost: vec![], persist: HashMap::new(), stream };
+     // Each object is listed once. PowerPoint never lists one twice, and a hostile file that lists a
+     // big drawing many times would otherwise have it converted again for every listing (shapes ×
+     // listings, from linear input).
+@@ -224,9 +239,109 @@
+             out.push(l);
+         }
+     }
++    doc.persist = persist;
+     Ok(doc)
+ }
+ 
++/// LOCAL CHANGE (xxun S07). Hyperlinks listed at most: a hostile file names as many as it likes.
++const MAX_HYPERLINKS: usize = 65_536;
++
++/// One entry of the document's hyperlink list (`ExHyperlinkContainer`, [MS-PPT] §2.10.16): where
++/// it goes outside the file (`target`: a URL or a path) and where inside (`location`: a bookmark,
++/// or for a slide `"slide id,slide number,title"`).
++#[derive(Clone, Debug, Default, PartialEq, Eq)]
++pub struct ExLink {
++    pub target: String,
++    pub location: String,
++}
++
++/// The document's hyperlinks by the id text and shapes refer to them with
++/// (`InteractiveInfoAtom.exHyperlinkIdRef`).
++pub fn hyperlinks(document: &Rec) -> HashMap<u32, ExLink> {
++    let mut out = HashMap::new();
++    let Some(list) = document.child(rt::EX_OBJ_LIST) else { return out };
++    for link in list.children_of(rt::EX_HYPERLINK).take(MAX_HYPERLINKS) {
++        let Some(id) = link.child(rt::EX_HYPERLINK_ATOM).and_then(|a| a.u32(0)) else { continue };
++        let text = |instance: u16| {
++            link.children()
++                .find(|r| r.kind == rt::CSTRING && r.instance == instance)
++                .map(|r| String::from_utf16_lossy(&cstring_units(r.data).collect::<Vec<_>>()))
++                .unwrap_or_default()
++        };
++        // Instance 0 is the name shown for the link; 1 its target; 3 the place in the target.
++        let (mut target, location) = (text(1), text(3));
++        if target.trim().is_empty() && location.trim().is_empty() {
++            // PowerPoint 97 writes the address as the name and nothing else: a URL as it is, a
++            // mail address and a bare `www.` host as the text that was typed.
++            target = address_of(text(0).trim()).unwrap_or_default();
++        }
++        out.entry(id).or_insert(ExLink { target, location });
++    }
++    out
++}
++
++/// The address a link's name is, when it is one: `scheme://…` and `mailto:` as they are, a mail
++/// address with `mailto:` before it, a `www.` host with `http://`. Anything else is a name.
++fn address_of(name: &str) -> Option<String> {
++    if name.is_empty() || name.chars().any(char::is_whitespace) {
++        return None;
++    }
++    let scheme = name.split_once(':').map(|(scheme, _)| scheme).filter(|s| !s.is_empty() && s.chars().all(|c| c.is_ascii_alphanumeric()));
++    if scheme.is_some() && (name.contains("://") || name.to_ascii_lowercase().starts_with("mailto:")) {
++        Some(name.to_string())
++    } else if name.to_ascii_lowercase().starts_with("www.") {
++        Some(format!("http://{name}"))
++    } else if name.split_once('@').is_some_and(|(user, host)| !user.is_empty() && host.contains('.') && !host.contains('@') && !name.contains('/')) {
++        Some(format!("mailto:{name}"))
++    } else {
++        None
++    }
++}
++
++#[cfg(test)]
++mod link_tests {
++    #[test]
++    fn a_link_named_by_its_address_goes_there() {
++        use super::address_of;
++        assert_eq!(address_of("http://example.org/a").as_deref(), Some("http://example.org/a"));
++        assert_eq!(address_of("someone@example.org").as_deref(), Some("mailto:someone@example.org"));
++        assert_eq!(address_of("www.example.org/报告").as_deref(), Some("http://www.example.org/报告"));
++        assert_eq!(address_of("Quarterly report"), None);
++        assert_eq!(address_of("see: the notes"), None);
++        assert_eq!(address_of(""), None);
++    }
++}
++
++/// An embedded object the document lists (`ExOleEmbedContainer`, [MS-PPT] §2.10.27): the id
++/// shapes show it by, the persist id of its storage, and its names.
++#[derive(Clone, Debug, Default, PartialEq, Eq)]
++pub struct ExObject {
++    pub id: u32,
++    pub storage: u32,
++    /// The class of the object as its application registers it (`MSGraph.Chart.8`).
++    pub prog_id: String,
++    /// The name its menu shows (`Chart`, `Worksheet`).
++    pub name: String,
++}
++
++pub fn embedded_objects(document: &Rec) -> Vec<ExObject> {
++    let Some(list) = document.child(rt::EX_OBJ_LIST) else { return vec![] };
++    list.children_of(rt::EX_OLE_EMBED)
++        .take(MAX_HYPERLINKS)
++        .filter_map(|embed| {
++            let atom = embed.child(rt::EX_OLE_OBJ_ATOM)?;
++            let text = |instance: u16| {
++                embed
++                    .children()
++                    .find(|r| r.kind == rt::CSTRING && r.instance == instance)
++                    .map(|r| String::from_utf16_lossy(&cstring_units(r.data).collect::<Vec<_>>()))
++                    .unwrap_or_default()
++            };
++            Some(ExObject { id: atom.u32(8)?, storage: atom.u32(16)?, prog_id: text(2), name: text(1) })
++        })
++        .collect()
++}
++
+ /// Read one persist directory into `persist`, taking each word read from `words`.
+ fn read_persist_directory(b: &[u8], persist: &mut HashMap<u32, usize>, words: &mut usize) {
+     let mut c = crate::record::Cursor::new(b);
+--- upstream/src/draw.rs
++++ xxun/src/draw.rs
+@@ -60,6 +60,9 @@
+     pub const NAME: u16 = 0x0380;
+     pub const DESCRIPTION: u16 = 0x0381;
+     pub const GROUP_BOOLS: u16 = 0x03BF;
++    // LOCAL CHANGE (xxun S02).
++    /// `tableProperties` on a group's own shape: bit 0, `fIsTable`, makes the group a table.
++    pub const TABLE_PROPS: u16 = 0x039F;
+ }
+ 
+ /// One property value: the 32-bit operand and, for complex properties, the extra bytes.
+@@ -207,6 +210,11 @@
+     pub placeholder: Option<Placeholder>,
+     /// The records of the shape's text box (`OfficeArtClientTextbox`).
+     pub text: Option<Rec<'a>>,
++    /// LOCAL CHANGE (xxun S07): what a click on the shape, and the mouse over it, does.
++    pub click: Option<crate::text::LinkRef>,
++    pub hover: Option<crate::text::LinkRef>,
++    /// The embedded object the shape shows (`ExObjRefAtom`): an id of the document's object list.
++    pub ex_obj: Option<u32>,
+ }
+ 
+ /// The top-level shapes and the background shape of a `DrawingContainer`.
+@@ -273,6 +281,9 @@
+         is_group: false,
+         placeholder: None,
+         text: None,
++        click: None,
++        hover: None,
++        ex_obj: None,
+     };
+     // Tables in specificity order: primary, then secondary and tertiary.
+     let mut tables: Vec<Rec> = vec![];
+@@ -318,6 +329,15 @@
+                 if let Some(p) = r.child(rt::PLACEHOLDER_ATOM) {
+                     s.placeholder = Some(Placeholder { position: p.u32(0).unwrap_or(0), kind: p.u8(4).unwrap_or(0) });
+                 }
++                // LOCAL CHANGE (xxun S07).
++                for info in r.children_of(rt::INTERACTIVE_INFO) {
++                    match crate::text::link_ref(&info) {
++                        Some(link) if link.hover => s.hover = s.hover.or(Some(link)),
++                        Some(link) => s.click = s.click.or(Some(link)),
++                        None => {}
++                    }
++                }
++                s.ex_obj = r.child(rt::EX_OBJ_REF_ATOM).and_then(|a| a.u32(0));
+             }
+             rt::CLIENT_TEXTBOX => s.text = Some(r),
+             _ => {}
+--- upstream/src/lib.rs
++++ xxun/src/lib.rs
+@@ -14,7 +14,11 @@
+ mod doc;
+ mod draw;
+ mod geom;
++// LOCAL CHANGE (xxun S07).
++mod ole;
+ mod record;
++// LOCAL CHANGE (xxun S02).
++mod table;
+ mod text;
+ 
+ use deckcraft_model::Presentation;
+@@ -48,6 +52,18 @@
+ /// [`import`], plus the slides the file lists but whose objects couldn't be found, so they are not
+ /// in the presentation.
+ pub fn import_checked(bytes: &[u8]) -> Result<(Presentation, Vec<String>), PptError> {
++    import_with_objects(bytes).map(|(p, lost, _)| (p, lost))
++}
++
++pub use ole::{DataCell, Embedded};
++// LOCAL CHANGE (xxun S39)
++pub use convert::take_placed_loose_text;
++
++/// LOCAL CHANGE (xxun S07). [`import_checked`], plus the embedded objects that hold data: the
++/// datasheet of each Microsoft Graph chart, and the workbook of each embedded Excel sheet or
++/// chart, with the shape of the presentation that shows it. The presentation keeps the picture of
++/// each object, as the file draws it.
++pub fn import_with_objects(bytes: &[u8]) -> Result<(Presentation, Vec<String>, Vec<Embedded>), PptError> {
+     let file = cfb::CompoundFile::open(bytes).map_err(|e| match e {
+         cfb::CfbError::NotCfb => PptError::NotPpt,
+         other => PptError::Damaged(other.to_string()),
+@@ -60,7 +76,9 @@
+     // A damaged or missing picture stream costs the pictures, not the presentation.
+     let pictures = file.read_root_stream("Pictures").unwrap_or_default();
+     let d = doc::read(&current_user, &stream)?;
+-    Ok((convert::convert(&d, &pictures), d.lost.clone()))
++    let (presentation, shown) = convert::convert_with_objects(&d, &pictures);
++    let objects = ole::embedded(&d, &shown);
++    Ok((presentation, d.lost.clone(), objects))
+ }
+ 
+ #[cfg(test)]
+--- upstream/src/ole.rs
++++ xxun/src/ole.rs
+@@ -0,0 +1,204 @@
++//! LOCAL CHANGE (xxun S07). The data of embedded objects ([MS-PPT] §2.10.27–2.10.34): a chart in
++//! a `.ppt` is an OLE object, a picture of the chart on the slide and, in the object's own
++//! storage, the numbers it was drawn from. The presentation keeps the picture; this module reads
++//! the numbers.
++//!
++//! The storage is a compound file inside the `PowerPoint Document` stream (`ExOleObjStg`,
++//! deflated when the record's instance is 1). Two kinds hold a table:
++//!
++//! - Microsoft Graph (`MSGraph.Chart.8`): a `Workbook` stream whose first part is the chart's
++//!   datasheet, cells in the short record forms `Number` (0x0003: row, column, three attribute
++//!   bytes, an IEEE double) and `Label` (0x0004: row, column, three attribute bytes, a character
++//!   count in one byte, a flags byte, then one byte or — flag 1 — two bytes a character). Row 0 names the
++//!   categories and column 0 the series, when the series are in rows, which is Graph's default.
++//!   The chart's kind is the first chart-group record of the part that follows (`Bar` 0x1017,
++//!   `Line` 0x1018, `Pie` 0x1019, `Area` 0x101A, `Scatter` 0x101B, `Radar` 0x103E).
++//! - Excel (`Excel.Sheet.8`, `Excel.Chart.8`): a whole workbook. It is handed on as it is, for a
++//!   workbook reader.
++
++use deckcraft_model::ShapeId;
++
++use crate::cfb::{self, u16_at};
++use crate::doc::{self, Doc, rt};
++use crate::record::Rec;
++
++/// Storages inflated at most, each and together; rows, columns and cells of one datasheet.
++const MAX_STORAGE: usize = 64 << 20;
++const MAX_STORAGES: usize = 512 << 20;
++const MAX_ROWS: usize = 4096;
++const MAX_COLS: usize = 256;
++const MAX_CELLS: usize = 200_000;
++
++#[derive(Clone, Debug, Default, PartialEq)]
++pub enum DataCell {
++    #[default]
++    Empty,
++    Number(f64),
++    Text(String),
++}
++
++/// An embedded object that holds data, and the shape that shows it.
++#[derive(Clone, Debug, PartialEq)]
++pub struct Embedded {
++    pub shape: ShapeId,
++    /// The class of the object (`MSGraph.Chart.8`, `Excel.Sheet.8`).
++    pub prog_id: String,
++    /// The kind of a Microsoft Graph chart, when its records say: `Bar`, `Line`, `Pie`, `Area`,
++    /// `Scatter`, `Radar`, `Surface`.
++    pub chart: Option<&'static str>,
++    /// A Microsoft Graph datasheet, row by row; empty for every other object.
++    pub rows: Vec<Vec<DataCell>>,
++    /// The object's `Workbook` stream when it is not a datasheet: an Excel workbook.
++    pub workbook: Option<Vec<u8>>,
++}
++
++/// The compound file of an embedded object.
++fn storage(d: &Doc, persist: u32, budget: &mut usize) -> Option<Vec<u8>> {
++    let rec = d.persist.get(&persist).and_then(|&at| Rec::at(d.stream, at)).filter(|r| r.kind == rt::EX_OLE_OBJ_STG)?;
++    if rec.instance != 1 {
++        return (rec.data.len() <= *budget).then(|| rec.data.to_vec());
++    }
++    // Deflated: the size it inflates to, then a zlib stream.
++    let size = usize::try_from(rec.u32(0)?).ok()?;
++    let out = miniz_oxide::inflate::decompress_to_vec_zlib_with_limit(rec.data.get(4..)?, size.min(MAX_STORAGE).min(*budget)).ok()?;
++    *budget = budget.saturating_sub(out.len());
++    Some(out)
++}
++
++/// The cells of a Microsoft Graph datasheet and the chart's kind, from its `Workbook` stream.
++/// No cell: `None` (the stream is another application's).
++pub(crate) fn datasheet(stream: &[u8]) -> Option<(Vec<Vec<DataCell>>, Option<&'static str>)> {
++    let mut rows: Vec<Vec<DataCell>> = Vec::new();
++    let (mut cells, mut kind, mut at) = (0usize, None, 0usize);
++    while let (Some(id), Some(len)) = (u16_at(stream, at), u16_at(stream, at + 2)) {
++        let Some(body) = stream.get(at + 4..at + 4 + usize::from(len)) else { break };
++        at += 4 + usize::from(len);
++        let cell = match id {
++            0x0003 => body.get(7..15).and_then(|b| <[u8; 8]>::try_from(b).ok()).map(|b| DataCell::Number(f64::from_le_bytes(b))),
++            0x0004 => (|| {
++                let count = usize::from(*body.get(7)?);
++                let text = body.get(9..)?;
++                Some(DataCell::Text(if body.get(8)? & 1 != 0 {
++                    let units: Vec<u16> = text.as_chunks::<2>().0.iter().take(count).map(|c| u16::from_le_bytes(*c)).collect();
++                    String::from_utf16_lossy(&units)
++                } else {
++                    text.iter().take(count).map(|&b| char::from(b)).collect()
++                }))
++            })(),
++            0x1017..=0x101B | 0x103E | 0x103F => {
++                kind = kind.or(Some(match id {
++                    0x1017 => "Bar",
++                    0x1018 => "Line",
++                    0x1019 => "Pie",
++                    0x101A => "Area",
++                    0x101B => "Scatter",
++                    0x103E => "Radar",
++                    _ => "Surface",
++                }));
++                None
++            }
++            _ => None,
++        };
++        let Some(cell) = cell else { continue };
++        let (Some(row), Some(col)) = (u16_at(body, 0).map(usize::from), u16_at(body, 2).map(usize::from)) else { continue };
++        if row >= MAX_ROWS || col >= MAX_COLS || cells >= MAX_CELLS {
++            continue;
++        }
++        cells += 1;
++        if rows.len() <= row {
++            rows.resize_with(row + 1, Vec::new);
++        }
++        if let Some(line) = rows.get_mut(row) {
++            if line.len() <= col {
++                line.resize(col + 1, DataCell::Empty);
++            }
++            if let Some(slot) = line.get_mut(col) {
++                *slot = cell;
++            }
++        }
++    }
++    (cells > 0).then_some((rows, kind))
++}
++
++/// The embedded objects of `d` that hold data, for the shapes that show them (`shown`: a shape
++/// and the id of its object in the document's list).
++pub(crate) fn embedded(d: &Doc, shown: &[(ShapeId, u32)]) -> Vec<Embedded> {
++    if shown.is_empty() {
++        return Vec::new();
++    }
++    let listed = doc::embedded_objects(&d.document);
++    let mut budget = MAX_STORAGES;
++    let mut out = Vec::new();
++    for (shape, id) in shown {
++        let Some(object) = listed.iter().find(|o| o.id == *id) else { continue };
++        let Some(bytes) = storage(d, object.storage, &mut budget) else { continue };
++        let Ok(file) = cfb::CompoundFile::open(&bytes) else { continue };
++        let Some(stream) = ["Workbook", "Book"].iter().find_map(|name| file.read_root_stream(name).ok()) else { continue };
++        let (rows, chart, workbook) = match datasheet(&stream) {
++            Some((rows, chart)) => (rows, chart, None),
++            None => (Vec::new(), None, Some(bytes)),
++        };
++        out.push(Embedded { shape: *shape, prog_id: object.prog_id.clone(), chart, rows, workbook });
++    }
++    out
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    fn record(id: u16, body: &[u8]) -> Vec<u8> {
++        let mut out = id.to_le_bytes().to_vec();
++        out.extend((body.len() as u16).to_le_bytes());
++        out.extend(body);
++        out
++    }
++
++    fn label(row: u16, col: u16, text: &str, wide: bool) -> Vec<u8> {
++        let mut body = [row.to_le_bytes(), col.to_le_bytes()].concat();
++        body.extend([0, 0, 0]);
++        body.push(text.encode_utf16().count() as u8);
++        body.push(u8::from(wide));
++        if wide {
++            body.extend(text.encode_utf16().flat_map(u16::to_le_bytes));
++        } else {
++            body.extend(text.bytes());
++        }
++        record(0x0004, &body)
++    }
++
++    fn number(row: u16, col: u16, value: f64) -> Vec<u8> {
++        let mut body = [row.to_le_bytes(), col.to_le_bytes()].concat();
++        body.extend([0, 0, 0]);
++        body.extend(value.to_le_bytes());
++        record(0x0003, &body)
++    }
++
++    #[test]
++    fn a_datasheet_is_read_row_by_row_with_the_kind_of_its_chart() {
++        let stream = [label(0, 1, "North", false), label(1, 0, "Sales", false), number(1, 1, 20.5), record(0x1018, &[0; 2]), record(0x1017, &[0; 6])].concat();
++        let (rows, kind) = datasheet(&stream).expect("a datasheet");
++        assert_eq!(kind, Some("Line"), "the first chart group names the kind");
++        assert_eq!(rows[0], vec![DataCell::Empty, DataCell::Text("North".into())]);
++        assert_eq!(rows[1], vec![DataCell::Text("Sales".into()), DataCell::Number(20.5)]);
++    }
++
++    /// Latin and CJK: a label in two bytes a character is read as UTF-16, not byte by byte.
++    #[test]
++    fn cjk_labels_of_a_datasheet_are_read() {
++        let stream = [label(0, 1, "第一季度", true), label(1, 0, "营业收入", true), number(1, 1, 3.0)].concat();
++        let (rows, _) = datasheet(&stream).expect("a datasheet");
++        assert_eq!(rows[0][1], DataCell::Text("第一季度".into()));
++        assert_eq!(rows[1][0], DataCell::Text("营业收入".into()));
++    }
++
++    #[test]
++    fn a_stream_without_cells_or_cut_short_is_no_datasheet() {
++        assert_eq!(datasheet(&record(0x0809, &[0; 16])), None);
++        let mut cut = label(0, 0, "abc", false);
++        cut.truncate(cut.len() - 5);
++        assert_eq!(datasheet(&cut), None);
++        // a cell outside the bounds is left out, not an allocation
++        assert_eq!(datasheet(&number(60_000, 0, 1.0)), None);
++    }
++}
+--- upstream/src/table.rs
++++ xxun/src/table.rs
+@@ -0,0 +1,291 @@
++// LOCAL CHANGE (xxun S02): this module.
++//! Tables. PowerPoint 97-2003 has no table object: a table is a group whose own shape carries
++//! `tableProperties` ([MS-ODRAW] §2.3.4.37, property 0x039F, `fIsTable`), and whose children are
++//! one rectangle per cell — a merged cell is one rectangle over several rows or columns — and
++//! one line per stretch of border. The grid is not stored: it is where the cells' edges are.
++//!
++//! [`table_of`] turns the shapes of such a group into a [`Table`]: columns and rows from the
++//! edges, each rectangle's text, fill and margins into its cell, merges from the rectangles
++//! that span, borders from the lines; a slot of the grid no rectangle holds is an empty cell.
++//! A group whose shapes are not cells of a grid — cells that overlap, a turned shape, anything
++//! that is neither a cell nor a line — is left a group: nothing is guessed, and nothing is lost.
++
++use deckcraft_model::table::{Cell, Row, Table};
++use deckcraft_model::{Fill, Line, Shape, ShapeKind, Xfrm};
++
++/// Edges closer than this (points) are one edge: cells are written in master units (1/8 pt)
++/// and scaled through the group, so neighbours differ by rounding.
++const SAME_EDGE: f64 = 0.75;
++/// A shape thinner than this (points) is a border line, not a cell.
++const THIN: f64 = 0.5;
++/// PowerPoint's own limit is 75 rows and 75 columns.
++const MAX_SIDE: usize = 256;
++
++/// A cell rectangle: the shape and the grid lines it lies between.
++struct Placed<'a> {
++    shape: &'a Shape,
++    c0: usize,
++    c1: usize,
++    r0: usize,
++    r1: usize,
++}
++
++/// The sorted distinct values of `edges`, taking values within [`SAME_EDGE`] for one.
++fn stops(mut edges: Vec<f64>) -> Vec<f64> {
++    edges.retain(|e| e.is_finite());
++    edges.sort_by(f64::total_cmp);
++    let mut out: Vec<f64> = Vec::new();
++    for e in edges {
++        if out.last().is_none_or(|last| e - *last > SAME_EDGE) {
++            out.push(e);
++        }
++    }
++    out
++}
++
++fn index_of(stops: &[f64], edge: f64) -> Option<usize> {
++    stops.iter().position(|s| (edge - *s).abs() <= SAME_EDGE)
++}
++
++/// Whether a line is drawn: it has a fill that is not "none".
++fn drawn(line: &Line) -> bool {
++    line.fill.as_ref().is_some_and(|fill| !matches!(fill, Fill::None))
++}
++
++/// The table a table group's shapes make, or `None` when they are not the cells of a grid.
++pub(crate) fn table_of(children: &[Shape]) -> Option<Table> {
++    let mut cells: Vec<(&Shape, Xfrm)> = Vec::new();
++    let mut lines: Vec<(&Shape, Xfrm)> = Vec::new();
++    for shape in children {
++        if shape.hidden {
++            continue;
++        }
++        let at = shape.xfrm?;
++        if at.rot != 0.0 || !(at.w.is_finite() && at.h.is_finite()) {
++            return None;
++        }
++        match shape.kind {
++            ShapeKind::Shape | ShapeKind::Connector { .. } if at.w < THIN || at.h < THIN => lines.push((shape, at)),
++            ShapeKind::Shape => cells.push((shape, at)),
++            _ => return None,
++        }
++    }
++    if cells.is_empty() {
++        return None;
++    }
++    let xs = stops(cells.iter().flat_map(|(_, at)| [at.x, at.x + at.w]).collect());
++    let ys = stops(cells.iter().flat_map(|(_, at)| [at.y, at.y + at.h]).collect());
++    let (n_cols, n_rows) = (xs.len().checked_sub(1)?, ys.len().checked_sub(1)?);
++    if n_cols == 0 || n_rows == 0 || n_cols > MAX_SIDE || n_rows > MAX_SIDE {
++        return None;
++    }
++
++    // Which rectangle holds each slot of the grid: no slot twice, or it is not a table.
++    let mut owner: Vec<Option<usize>> = vec![None; n_cols * n_rows];
++    let mut placed: Vec<Placed> = Vec::with_capacity(cells.len());
++    for (shape, at) in &cells {
++        let (c0, c1) = (index_of(&xs, at.x)?, index_of(&xs, at.x + at.w)?);
++        let (r0, r1) = (index_of(&ys, at.y)?, index_of(&ys, at.y + at.h)?);
++        if c1 <= c0 || r1 <= r0 {
++            return None;
++        }
++        for r in r0..r1 {
++            for c in c0..c1 {
++                let slot = owner.get_mut(r * n_cols + c)?;
++                if slot.is_some() {
++                    return None;
++                }
++                *slot = Some(placed.len());
++            }
++        }
++        placed.push(Placed { shape, c0, c1, r0, r1 });
++    }
++
++    let covered = |r: usize, c: usize, p: &Placed| Cell { grid_span: 1, row_span: 1, h_merge: c > p.c0, v_merge: r > p.r0, ..Default::default() };
++    // A slot no rectangle holds (real tables have them: a cell deleted from the group) is an
++    // empty cell that draws nothing, so that every other cell stays in its row and column.
++    let hole = || Cell { fill: Some(Fill::None), ..Cell::new("") };
++    let mut rows: Vec<Row> = (0..n_rows)
++        .map(|r| Row {
++            height: ys[r + 1] - ys[r],
++            cells: (0..n_cols)
++                .map(|c| match owner[r * n_cols + c].and_then(|i| placed.get(i)) {
++                    Some(p) if (r, c) == (p.r0, p.c0) => cell_of(p),
++                    Some(p) => covered(r, c, p),
++                    None => hole(),
++                })
++                .collect(),
++        })
++        .collect();
++
++    // A line along a grid line is the border of the cells on both sides of it, where that grid
++    // line is a cell's own edge (not a line crossing a merged cell).
++    for (shape, at) in &lines {
++        let Some(line) = shape.line.as_ref().filter(|line| drawn(line)) else { continue };
++        let vertical = at.w < THIN;
++        if vertical {
++            let Some(k) = index_of(&xs, at.x) else { continue };
++            for r in (0..n_rows).filter(|r| at.y - SAME_EDGE <= ys[*r] && ys[r + 1] <= at.y + at.h + SAME_EDGE) {
++                if k < n_cols {
++                    set_border(&mut rows, &placed, &owner, n_cols, (r, k), 0, line);
++                }
++                if k > 0 {
++                    set_border(&mut rows, &placed, &owner, n_cols, (r, k - 1), 1, line);
++                }
++            }
++        } else {
++            let Some(k) = index_of(&ys, at.y) else { continue };
++            for c in (0..n_cols).filter(|c| at.x - SAME_EDGE <= xs[*c] && xs[c + 1] <= at.x + at.w + SAME_EDGE) {
++                if k < n_rows {
++                    set_border(&mut rows, &placed, &owner, n_cols, (k, c), 2, line);
++                }
++                if k > 0 {
++                    set_border(&mut rows, &placed, &owner, n_cols, (k - 1, c), 3, line);
++                }
++            }
++        }
++    }
++
++    Some(Table {
++        cols: xs.windows(2).map(|w| w[1] - w[0]).collect(),
++        rows,
++        // PowerPoint 97-2003 has no table styles: what the cells carry is all there is.
++        style: "none".into(),
++        first_row: false,
++        band_row: false,
++        ..Default::default()
++    })
++}
++
++/// The cell a rectangle makes: its text with the rectangle's own insets and anchor, its fill,
++/// and its outline, when it has one, on all four sides.
++fn cell_of(p: &Placed) -> Cell {
++    let text = p.shape.text.clone().unwrap_or_default();
++    let body = &text.body;
++    let margins = (body.inset_l.is_some() || body.inset_r.is_some() || body.inset_t.is_some() || body.inset_b.is_some())
++        .then(|| [body.inset_l.unwrap_or(7.2), body.inset_r.unwrap_or(7.2), body.inset_t.unwrap_or(3.6), body.inset_b.unwrap_or(3.6)]);
++    let outline = p.shape.line.as_ref().filter(|line| drawn(line));
++    Cell {
++        anchor: body.anchor,
++        anchor_ctr: body.anchor_ctr,
++        vertical: body.vert,
++        margins,
++        fill: p.shape.fill.clone(),
++        borders: [outline.cloned(), outline.cloned(), outline.cloned(), outline.cloned()],
++        grid_span: (p.c1 - p.c0) as u32,
++        row_span: (p.r1 - p.r0) as u32,
++        text,
++        ..Default::default()
++    }
++}
++
++/// Give the cell that holds slot `(r, c)` the border `side` (0 left, 1 right, 2 top, 3 bottom)
++/// when that side of the slot is the cell's own edge.
++fn set_border(rows: &mut [Row], placed: &[Placed], owner: &[Option<usize>], n_cols: usize, (r, c): (usize, usize), side: usize, line: &Line) {
++    let Some(p) = owner.get(r * n_cols + c).copied().flatten().and_then(|i| placed.get(i)) else { return };
++    let at_edge = match side {
++        0 => c == p.c0,
++        1 => c + 1 == p.c1,
++        2 => r == p.r0,
++        _ => r + 1 == p.r1,
++    };
++    if at_edge && let Some(cell) = rows.get_mut(p.r0).and_then(|row| row.cells.get_mut(p.c0)) {
++        cell.borders[side] = Some(line.clone());
++    }
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++    use deckcraft_color::Rgba;
++    use deckcraft_model::{ColorRef, TextBody};
++
++    fn rect(text: &str, x: f64, y: f64, w: f64, h: f64) -> Shape {
++        Shape { xfrm: Some(Xfrm::new(x, y, w, h)), text: Some(TextBody::from_text(text)), fill: Some(Fill::None), ..Default::default() }
++    }
++
++    fn rule(x: f64, y: f64, w: f64, h: f64) -> Shape {
++        let black = Line::solid(ColorRef::rgb(Rgba::rgb(0, 0, 0)), 1.0);
++        Shape { xfrm: Some(Xfrm::new(x, y, w, h)), line: Some(black), ..Default::default() }
++    }
++
++    fn texts(table: &Table) -> Vec<Vec<String>> {
++        table.rows.iter().map(|row| row.cells.iter().map(|cell| cell.text.text()).collect()).collect()
++    }
++
++    #[test]
++    fn rectangles_that_tile_a_grid_are_a_table() {
++        // Written in any order, with a rounding error on one edge.
++        let shapes = [rect("d", 100.0, 30.0, 60.0, 20.0), rect("a", 0.0, 0.0, 100.0, 30.0), rect("b", 100.2, 0.0, 59.8, 30.0), rect("c", 0.0, 30.0, 100.0, 20.0)];
++        let table = table_of(&shapes).expect("a table");
++        assert_eq!(texts(&table), [["a", "b"], ["c", "d"]]);
++        assert_eq!(table.cols.iter().map(|w| w.round()).collect::<Vec<_>>(), [100.0, 60.0]);
++        assert_eq!(table.rows.iter().map(|r| r.height).collect::<Vec<_>>(), [30.0, 20.0]);
++        assert_eq!(table.style, "none");
++        assert!(!table.first_row && !table.band_row, "no style is invented for it");
++    }
++
++    #[test]
++    fn a_rectangle_over_several_cells_is_a_merged_cell() {
++        // A band over both columns, a tall cell over two rows, two single cells.
++        let shapes = [rect("band", 0.0, 0.0, 200.0, 20.0), rect("tall", 0.0, 20.0, 100.0, 40.0), rect("x", 100.0, 20.0, 100.0, 20.0), rect("y", 100.0, 40.0, 100.0, 20.0)];
++        let table = table_of(&shapes).expect("a table");
++        assert_eq!(texts(&table), [["band", ""], ["tall", "x"], ["", "y"]]);
++        let cell = |r, c| table.cell(r, c).expect("a cell");
++        assert_eq!((cell(0, 0).grid_span, cell(0, 0).row_span), (2, 1));
++        assert!(cell(0, 1).h_merge && !cell(0, 1).v_merge);
++        assert_eq!((cell(1, 0).grid_span, cell(1, 0).row_span), (1, 2));
++        assert!(cell(2, 0).v_merge && !cell(2, 0).h_merge);
++        assert!(!cell(1, 1).is_covered() && !cell(2, 1).is_covered());
++    }
++
++    #[test]
++    fn what_is_not_a_grid_of_cells_stays_a_group() {
++        let overlap = [rect("a", 0.0, 0.0, 100.0, 20.0), rect("b", 50.0, 0.0, 100.0, 20.0), rect("c", 0.0, 0.0, 50.0, 20.0)];
++        assert!(table_of(&overlap).is_none(), "two rectangles on one slot");
++        let mut turned = rect("a", 0.0, 0.0, 100.0, 20.0);
++        turned.xfrm = Some(Xfrm { rot: 30.0, ..Xfrm::new(0.0, 0.0, 100.0, 20.0) });
++        assert!(table_of(&[turned]).is_none(), "a turned cell");
++        let group = Shape { xfrm: Some(Xfrm::new(0.0, 0.0, 10.0, 10.0)), kind: ShapeKind::Group { children: vec![], child: Xfrm::default() }, ..Default::default() };
++        assert!(table_of(&[rect("a", 0.0, 0.0, 100.0, 20.0), group]).is_none(), "something that is neither a cell nor a line");
++        assert!(table_of(&[rule(0.0, 0.0, 100.0, 0.0)]).is_none(), "lines and no cell");
++    }
++
++    #[test]
++    fn a_slot_no_rectangle_holds_is_an_empty_cell() {
++        let shapes = [rect("a", 0.0, 0.0, 100.0, 20.0), rect("b", 100.0, 0.0, 100.0, 20.0), rect("c", 0.0, 20.0, 100.0, 20.0)];
++        let table = table_of(&shapes).expect("a table");
++        assert_eq!(texts(&table), [["a", "b"], ["c", ""]]);
++        let hole = table.cell(1, 1).expect("a cell");
++        assert!(!hole.is_covered() && matches!(hole.fill, Some(Fill::None)) && hole.borders.iter().all(Option::is_none));
++    }
++
++    #[test]
++    fn lines_are_the_borders_of_the_cells_they_run_along() {
++        // Two columns under a band; one line down the middle of the whole table, one under the band.
++        let shapes = [
++            rect("band", 0.0, 0.0, 200.0, 20.0),
++            rect("a", 0.0, 20.0, 100.0, 20.0),
++            rect("b", 100.0, 20.0, 100.0, 20.0),
++            rule(100.0, 0.0, 0.0, 40.0),
++            rule(0.0, 20.0, 200.0, 0.0),
++        ];
++        let table = table_of(&shapes).expect("a table");
++        let borders = |r, c| table.cell(r, c).expect("a cell").borders.clone().map(|b| b.is_some());
++        // left, right, top, bottom
++        assert_eq!(borders(0, 0), [false, false, false, true], "the middle line crosses the band and is not its border");
++        assert_eq!(borders(1, 0), [false, true, true, false]);
++        assert_eq!(borders(1, 1), [true, false, true, false]);
++    }
++
++    #[test]
++    fn a_cell_keeps_its_fill_and_its_own_outline() {
++        let mut filled = rect("a", 0.0, 0.0, 100.0, 20.0);
++        filled.fill = Some(Fill::solid(ColorRef::rgb(Rgba::rgb(0x1F, 0x4E, 0x79))));
++        filled.line = Some(Line::solid(ColorRef::rgb(Rgba::rgb(0, 0, 0)), 0.75));
++        let table = table_of(&[filled]).expect("a table");
++        let cell = table.cell(0, 0).expect("a cell");
++        assert!(matches!(cell.fill, Some(Fill::Solid { .. })));
++        assert!(cell.borders.iter().all(Option::is_some));
++    }
++}
+--- upstream/src/tests.rs
++++ xxun/src/tests.rs
+@@ -935,3 +935,49 @@
+     assert!(matches!(paras[0].props.bullet, Some(Bullet::Char { .. })), "{:?}", paras[0].props.bullet);
+     assert_eq!(paras[1].props.bullet, Some(Bullet::AutoNum { scheme: "arabicPeriod".into(), start_at: 4 }));
+ }
++
++/// LOCAL CHANGE (xxun S39). A slide whose container holds text records directly and whose drawing
++/// holds no text shows that text — the title block as the title, the rest as the body — and the
++/// count says so. A slide with text in its drawing is left alone: stray records of a real file
++/// are not text PowerPoint shows.
++#[test]
++fn text_outside_the_drawing_is_placed_only_on_a_slide_without_text() {
++    let loose = [
++        atom(rt::TEXT_HEADER, 0, &0u32.to_le_bytes()),
++        atom(rt::TEXT_BYTES, 0, b"Loose title\r"),
++        atom(rt::TEXT_HEADER, 0, &1u32.to_le_bytes()),
++        atom(rt::TEXT_BYTES, 0, b"First point\rSecond point\r"),
++        atom(rt::TEXT_HEADER, 0, &1u32.to_le_bytes()),
++        atom(rt::TEXT_BYTES, 0, b"Third point\r"),
++    ];
++    let import = |children: Vec<Vec<u8>>| {
++        let slide = container(rt::SLIDE, 0, &children);
++        let (cu, doc, pics) = streams_of(0xE391_C05F, 1, slide, None);
++        crate::import(&crate::cfb::build(&[("Current User", &cu), ("PowerPoint Document", &doc), ("Pictures", &pics)])).unwrap()
++    };
++    let words = |s: &deckcraft_model::Shape| -> Vec<String> {
++        s.text.iter().flat_map(|t| &t.paragraphs).map(|p| p.runs.iter().map(|r| r.text.as_str()).collect::<String>()).filter(|t| !t.is_empty()).collect()
++    };
++
++    // No drawing at all: the two placeholders.
++    let _ = crate::take_placed_loose_text();
++    let mut children = vec![slide_atom(1, MASTER_ID, 0x7)];
++    children.extend(loose.iter().cloned());
++    let p = import(children);
++    let shapes = &p.slides[0].shapes;
++    let title = shapes.iter().find(|s| s.ph_type() == Some(PhType::Title)).expect("a title");
++    assert_eq!(words(title), ["Loose title"]);
++    let body = shapes.iter().find(|s| s.ph_type() == Some(PhType::Body)).expect("a body");
++    assert_eq!(words(body), ["First point", "Second point", "Third point"]);
++    assert_eq!(crate::take_placed_loose_text(), 3);
++    assert_eq!(crate::take_placed_loose_text(), 0, "counted once");
++
++    // A drawing with text: the loose records stay out.
++    let boxed = container(rt::SP_CONTAINER, 0, &[fsp(1, 2049, 0xA00), anchor(400, 500, 5260, 1200), text_box(4, "In the drawing", &[])]);
++    let mut children = vec![slide_atom(1, MASTER_ID, 0x7), drawing(None, &[boxed])];
++    children.extend(loose.iter().cloned());
++    let p = import(children);
++    let all: Vec<String> = p.slides[0].shapes.iter().flat_map(|s| words(s)).collect();
++    assert_eq!(all, ["In the drawing"]);
++    assert_eq!(crate::take_placed_loose_text(), 0);
++}
+--- upstream/src/text.rs
++++ xxun/src/text.rs
+@@ -427,6 +427,28 @@
+     DateTime,
+ }
+ 
++/// LOCAL CHANGE (xxun S07). What a click on text or on a shape does (`InteractiveInfoAtom`,
++/// [MS-PPT] §2.8.4), as the file says it; the document's hyperlink list turns `link` into an
++/// address.
++#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
++pub struct LinkRef {
++    /// `exHyperlinkIdRef`: an entry of the document's hyperlink list, 0 for none.
++    pub link: u32,
++    /// `action`: 3 a jump within the show, 4 a hyperlink.
++    pub action: u8,
++    /// `jump`: 1 next slide, 2 previous, 3 first, 4 last, 5 last viewed, 6 end of show.
++    pub jump: u8,
++    /// On mouse over (the container's instance 1), not on click.
++    pub hover: bool,
++}
++
++/// The action of an `InteractiveInfo` container (`MouseClickInteractiveInfoContainer` or
++/// `MouseOverInteractiveInfoContainer`).
++pub fn link_ref(info: &Rec) -> Option<LinkRef> {
++    let atom = info.child(rt::INTERACTIVE_INFO_ATOM)?;
++    Some(LinkRef { link: atom.u32(4)?, action: atom.u8(8)?, jump: atom.u8(10).unwrap_or(0), hover: info.instance == 1 })
++}
++
+ /// A block of text with its formatting runs.
+ #[derive(Clone, Debug, Default)]
+ pub struct TextBlock {
+@@ -439,12 +461,18 @@
+     /// Ruler overrides per level: (left margin, indent) in master units.
+     pub ruler: [(Option<u16>, Option<u16>); 5],
+     pub fields: Vec<(u32, FieldKind)>,
++    /// LOCAL CHANGE (xxun S07): the ranges of characters that carry a link or an action
++    /// (begin, end, what it does).
++    pub links: Vec<(u32, u32, LinkRef)>,
+     /// An `OutlineTextRefAtom`: the text is the n-th outline block of the slide list entry.
+     pub outline_ref: Option<u32>,
+     /// The slide list's outline block this text was read from.
+     pub outline_index: Option<usize>,
+ }
+ 
++/// Ranges of linked text kept for one block.
++const MAX_LINKS: usize = 4096;
++
+ /// Read a text block from a run of records starting at its `TextHeaderAtom` (inside a client text
+ /// box, or in the slide list). Stops at the next header or slide persist atom. A client text box
+ /// may hold only an `OutlineTextRefAtom` ([MS-PPT] OfficeArtClientTextbox), with no header: that
+@@ -453,6 +481,8 @@
+     let mut b = TextBlock::default();
+     let mut started = false;
+     let mut style: Option<Rec> = None;
++    // LOCAL CHANGE (xxun S07): an action, then the range of text it is on.
++    let mut action: Option<LinkRef> = None;
+     for r in records {
+         match r.kind {
+             rt::TEXT_HEADER if started => break,
+@@ -468,6 +498,16 @@
+             rt::OUTLINE_TEXT_REF => b.outline_ref = r.u32(0),
+             rt::SLIDE_NUMBER_MC => b.fields.extend(r.u32(0).map(|p| (p, FieldKind::SlideNumber))),
+             rt::DATETIME_MC | rt::GENERIC_DATE_MC => b.fields.extend(r.u32(0).map(|p| (p, FieldKind::DateTime))),
++            rt::INTERACTIVE_INFO => action = link_ref(&r),
++            rt::TX_INTERACTIVE_INFO => {
++                if let (Some(link), Some(begin), Some(end)) = (action.take(), r.i32(0), r.i32(4))
++                    && let (Ok(begin), Ok(end)) = (u32::try_from(begin), u32::try_from(end))
++                    && begin < end
++                    && b.links.len() < MAX_LINKS
++                {
++                    b.links.push((begin, end, link));
++                }
++            }
+             _ => {}
+         }
+     }
+@@ -582,6 +622,39 @@
+         assert!(read_cf(&mut Cursor::new(&0x0007_0000u32.to_le_bytes())).is_none());
+     }
+ 
++    /// LOCAL CHANGE (xxun S07). An action and the range of text it is on, twice: a link on click,
++    /// then a jump on mouse over. A range with no action before it, an empty one and a negative
++    /// one are no links.
++    #[test]
++    fn reads_the_linked_ranges_of_a_text_block() {
++        let info = |instance: u16, link: u32, action: u8, jump: u8| {
++            let mut body = [0u32.to_le_bytes(), link.to_le_bytes()].concat();
++            body.extend([action, 0, jump, 0, 8, 0, 0, 0]);
++            crate::record::build::container(rt::INTERACTIVE_INFO, instance, &[atom(rt::INTERACTIVE_INFO_ATOM, 0, &body)])
++        };
++        let range = |begin: i32, end: i32| atom(rt::TX_INTERACTIVE_INFO, 0, &[begin.to_le_bytes(), end.to_le_bytes()].concat());
++        let chars: Vec<u8> = "详见审计意见。".encode_utf16().flat_map(u16::to_le_bytes).collect();
++        let recs = [
++            atom(rt::TEXT_HEADER, 0, &4u32.to_le_bytes()),
++            atom(rt::TEXT_CHARS, 0, &chars),
++            info(0, 7, 4, 0),
++            range(2, 6),
++            info(1, 0, 3, 1),
++            range(0, 2),
++            range(3, 4),
++            info(0, 9, 4, 0),
++            range(5, 5),
++            info(0, 9, 4, 0),
++            range(-1, 3),
++        ]
++        .concat();
++        let b = read_block(crate::record::Records::new(&recs)).unwrap();
++        assert_eq!(
++            b.links,
++            vec![(2, 6, LinkRef { link: 7, action: 4, jump: 0, hover: false }), (0, 2, LinkRef { link: 0, action: 3, jump: 1, hover: true })]
++        );
++    }
++
+     #[test]
+     fn reads_a_text_block_with_runs() {
+         let chars: Vec<u8> = "Hi\rthere".encode_utf16().flat_map(u16::to_le_bytes).collect();

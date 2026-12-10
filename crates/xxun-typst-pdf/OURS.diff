@@ -1,0 +1,49 @@
+--- upstream/src/convert.rs
++++ xxun/src/convert.rs
+@@ -61,6 +61,8 @@
+         enable_tagging: options.tagged,
+         render_svg_glyph_fn: render_svg_glyph,
+         pretty: options.pretty,
++        // LOCAL CHANGE: deckcraft's krilla fork adds settings Typst does not set.
++        ..Default::default()
+     };
+ 
+     let mut document = Document::new_with(settings);
+@@ -528,6 +530,12 @@
+                 "a PDF floating point number is larger than the allowed limit";
+                 hint: "set the PDF version to PDF 1.5 or later";
+             ),
++            // LOCAL CHANGE: further errors reported by deckcraft's krilla fork.
++            _ => bail!(
++                Span::detached(),
++                "the PDF export failed";
++                hint: "please report this as a bug";
++            ),
+         },
+     }
+ }
+@@ -790,6 +798,11 @@
+                         pdf_version.as_str()
+                     )
+                 }
++            // LOCAL CHANGE: a feature deckcraft's krilla fork knows about.
++            _ => eco_format!(
++                "{prefix} a feature needs a newer PDF version than {}",
++                pdf_version.as_str()
++            ),
+             };
+ 
+             let diagnostic = SourceDiagnostic::error(span, message);
+@@ -834,6 +847,12 @@
+                     ))
+             }
+         }
++        // LOCAL CHANGE: further properties validated by deckcraft's krilla fork.
++        _ => error!(
++            Span::detached(),
++            "{prefix} the PDF uses a feature this export mode does not allow";
++            hint: "try exporting with a different standard";
++        ),
+     }
+ }
+ 

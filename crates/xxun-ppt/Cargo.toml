@@ -1,0 +1,23 @@
+[package]
+name = "xxun-ppt"
+version = "0.19.0"
+edition = "2024"
+license = "MIT OR Apache-2.0"
+rust-version = "1.95"
+description = "DeckCraft legacy PowerPoint 97-2003 (.ppt/.pot/.pps) import, written from the public [MS-PPT], [MS-ODRAW] and [MS-CFB] Open Specifications"
+
+# storytold/deckcraft at 7fbdc085, crates/ppt, with the local changes listed
+# in LOCAL-CHANGES.md. The sibling crates stay upstream's, at the same
+# commit, so that the model this reader fills is the one deckcraft writes.
+[dependencies]
+deckcraft-model = { git = "https://github.com/storytold/deckcraft", rev = "7fbdc085ebfd6ded43abd3d12a87377a7a0fa852" }
+deckcraft-geom = { git = "https://github.com/storytold/deckcraft", rev = "7fbdc085ebfd6ded43abd3d12a87377a7a0fa852" }
+deckcraft-color = { git = "https://github.com/storytold/deckcraft", rev = "7fbdc085ebfd6ded43abd3d12a87377a7a0fa852" }
+miniz_oxide = { version = "0.9", default-features = false, features = ["with-alloc"] }
+thiserror = "2"
+log = "0.4"
+
+[dev-dependencies]
+deckcraft-engine = { git = "https://github.com/storytold/deckcraft", rev = "7fbdc085ebfd6ded43abd3d12a87377a7a0fa852" }
+serde_json = { version = "1", features = ["float_roundtrip"] }
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "webp", "gif", "tiff", "bmp"] }

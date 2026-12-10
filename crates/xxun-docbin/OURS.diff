@@ -1,0 +1,1589 @@
+--- upstream/src/fib.rs
++++ xxun/src/fib.rs
+@@ -24,6 +24,10 @@
+     pub(crate) const STSHF: usize = 1;
+     pub(crate) const PLCF_FND_REF: usize = 2;
+     pub(crate) const PLCF_FND_TXT: usize = 3;
++    // LOCAL CHANGE (xxun S04): comments.
++    pub(crate) const PLCF_AND_REF: usize = 4;
++    pub(crate) const PLCF_AND_TXT: usize = 5;
++    pub(crate) const GRP_XST_ATN_OWNERS: usize = 36;
+     pub(crate) const PLCF_SED: usize = 6;
+     pub(crate) const PLCF_HDD: usize = 11;
+     pub(crate) const PLCF_BTE_CHPX: usize = 12;
+--- upstream/src/fmt.rs
++++ xxun/src/fmt.rs
+@@ -2,7 +2,7 @@
+ 
+ use craft_wordmodel::Rgb;
+ use craft_wordmodel::props::{
+-    Align, Border, BorderStyle, Borders, CharProps, Highlight, LineSpacing, ParaProps, TabAlign, TabLeader, TabStop, TextColor, Underline, VertAlign,
++    Align, Border, BorderStyle, Borders, CharProps, Highlight, LineSpacing, NumRef, ParaProps, TabAlign, TabLeader, TabStop, TextColor, Underline, VertAlign,
+ };
+ use craft_wordmodel::styles::{Style, StyleKind, StyleSheet};
+ 
+@@ -20,6 +20,10 @@
+ const C_CR: u16 = 0x6870; // explicit COLORREF
+ const C_HPS: u16 = 0x4A43; // half-points
+ const C_HPS_POS: u16 = 0x4845; // super/subscript by half-points
++// LOCAL CHANGE (xxun S01).
++/// `sprmCIss`: 0 = on the line, 1 = superscript, 2 = subscript ([MS-DOC] §2.6.1). It is how
++/// Word and LibreOffice write a raised or lowered run; `sprmCHpsPos` only moves one.
++const C_ISS: u16 = 0x2A48;
+ const C_FTC0: u16 = 0x4A4F; // font index (ASCII)
+ const C_FTC1: u16 = 0x4A50; // East Asian font index (sprmCRgFtc1)
+ const C_FTC_BI: u16 = 0x4A5E; // complex-script font index (sprmCFtcBi)
+@@ -46,6 +50,10 @@
+ const P_KEEP_FOLLOW: u16 = 0x2406; // keep with next
+ const P_PAGE_BREAK_BEFORE: u16 = 0x2407;
+ const P_OUTLVL: u16 = 0x2640;
++// LOCAL CHANGE (xxun S03).
++/// `sprmPFContextualSpacing`: no space between this paragraph and a neighbour of the same
++/// style ([MS-DOC] §2.6.2). List styles set it; without it every item of a list stands apart.
++const P_CONTEXTUAL_SPACING: u16 = 0x246D;
+ // Paragraph borders ([MS-DOC] §2.6.2). The 80 forms carry a Brc80 (palette colour), the
+ // newer ones a BrcOperand: cb(1) + Brc(8, with a full COLORREF).
+ const P_BRC_TOP80: u16 = 0x6424;
+@@ -252,6 +260,14 @@
+                 p.size = Some((hps as f32 / 2.0).clamp(1.0, 1638.0));
+             }
+         }
++        // LOCAL CHANGE (xxun S01).
++        C_ISS => {
++            p.vert_align = Some(match prl.operand.first().copied().unwrap_or(0) {
++                1 => VertAlign::Superscript,
++                2 => VertAlign::Subscript,
++                _ => VertAlign::Baseline,
++            });
++        }
+         C_HPS_POS => {
+             if let Some(pos) = s16_of(prl) {
+                 p.vert_align = Some(match pos {
+@@ -343,6 +359,8 @@
+     let s16 = |prl: &Prl| -> Option<i16> { u16_of(prl).map(|v| v as i16) };
+     match prl.op {
+         sprm::P_CHG_TABS | sprm::P_CHG_TABS_PAPX => change_tabs(p, prl),
++        // LOCAL CHANGE (xxun S03).
++        P_CONTEXTUAL_SPACING => p.contextual_spacing = Some(prl.operand.first().copied().unwrap_or(0) != 0),
+         P_JC | P_JC80 => {
+             p.align = match prl.operand.first().copied().unwrap_or(0) {
+                 1 => Some(Align::Center),
+@@ -466,9 +484,15 @@
+         // Inherit: properties come from the base chain, root first, then our own grpprls.
+         let mut chr = CharProps::default();
+         let mut para = ParaProps::default();
++        // LOCAL CHANGE (xxun S08): the list a style puts its paragraphs in.
++        let (mut ilfo, mut ilvl) = (0i32, 0u8);
+         for s in style_chain(raw, istd).into_iter().filter_map(|i| raw.get(i)) {
+             apply_chain(&mut chr, &s.chpx, fonts);
+             apply_chain_para(&mut para, &s.papx);
++            style_list(&s.papx, &mut ilfo, &mut ilvl);
++        }
++        if let Some(num) = crate::num_of(ilfo) {
++            para.numbering = Some(NumRef { num, level: ilvl });
+         }
+         if para.outline_level.is_none() && kind == StyleKind::Paragraph {
+             let h = heading_level(&st.name);
+@@ -572,6 +596,22 @@
+ }
+ 
+ /// Apply a grpprl of paragraph sprms.
++// LOCAL CHANGE (xxun S08).
++/// The list and the level a style's own paragraph properties name (`sprmPIlfo`, `sprmPIlvl`),
++/// over what its base said. "2.3.1 Scope" is rarely typed: the heading's style points at a
++/// list and Word counts. A reader that takes a paragraph's list only from the paragraph's own
++/// properties leaves every such heading without its number, and the headings under it counting
++/// from the wrong place.
++fn style_list(grpprl: &[u8], ilfo: &mut i32, ilvl: &mut u8) {
++    for prl in sprm::iter(grpprl) {
++        match (prl.op, prl.operand) {
++            (crate::P_ILFO, [b0, b1, ..]) => *ilfo = i32::from(i16::from_le_bytes([*b0, *b1])),
++            (crate::P_ILVL, [level, ..]) => *ilvl = (*level).min(8),
++            _ => {}
++        }
++    }
++}
++
+ fn apply_chain_para(para: &mut ParaProps, grpprl: &[u8]) {
+     for prl in sprm::iter(grpprl) {
+         if prl.sgc() == 1 {
+--- upstream/src/lib.rs
++++ xxun/src/lib.rs
+@@ -39,6 +39,9 @@
+ 
+ pub use write::write;
+ 
++// LOCAL CHANGE (xxun S33): the code page of 8-bit text a file does not label.
++pub use word6::{CodePageDecision, CodePageSource, set_code_page_hint, take_code_page_decision};
++
+ use std::sync::Arc;
+ 
+ use craft_wordmodel::link::hyperlink_target;
+@@ -164,8 +167,9 @@
+ /// text stream holds the placeholder U+0028 at its position.
+ const C_SYMBOL: u16 = 0x6A09;
+ /// `sprmPIlvl` / `sprmPIlfo`: the paragraph's list level and list.
+-const P_ILVL: u16 = 0x260A;
+-const P_ILFO: u16 = 0x460B;
++// LOCAL CHANGE (xxun S08): shared with the stylesheet (`fmt::style_list`).
++pub(crate) const P_ILVL: u16 = 0x260A;
++pub(crate) const P_ILFO: u16 = 0x460B;
+ 
+ /// Errors from reading a Word 97-2003 binary file.
+ #[derive(Debug, thiserror::Error, Clone, PartialEq)]
+@@ -321,6 +325,7 @@
+         raw_styles: &raw_styles,
+         sheet: &sheet,
+         notes: &[],
++        comments: &[],
+         marks: &[],
+         drawn: &[],
+         sect_ends: &[],
+@@ -398,12 +403,30 @@
+             note_links.push((cp, NoteKind::Endnote, id));
+         }
+     }
++    // LOCAL CHANGE (xxun S04): comments. Each comment's text is a part, as a note's is; its
++    // mark in the main document (U+0005, which the walk used to drop with every other
++    // control character) becomes the comment's range, opened and closed in place: the
++    // stretch of text a comment covers is a bookmark pair that is not read.
++    let atn_base = hdd_base.saturating_add(fib.ccp.hdd);
++    let mut comment_links: Vec<(u32, u32)> = Vec::new();
++    for raw in notes::parse_comments(&table, &fib) {
++        let Some((a, b)) = story(atn_base, fib.ccp.atn, raw.story) else { continue };
++        if doc.parts.len() >= MAX_PARTS {
++            break;
++        }
++        let blocks = story_blocks(&ctx, a, b, &mut pics, max_paragraphs)?;
++        let part = doc.add_part(PartKind::Comment, blocks);
++        let id = doc.comments.keys().next_back().map_or(1, |last| last.saturating_add(1));
++        doc.comments.insert(id, craft_wordmodel::Comment { author: raw.author, initials: raw.initials, part, ..Default::default() });
++        comment_links.push((raw.cp, id));
++    }
++    comment_links.sort_by_key(|(cp, _)| *cp);
+     // Sorted so the main walk finds each reference by binary search.
+     note_links.sort_by_key(|(cp, _, _)| *cp);
+     let marks = notes::parse_bookmarks(&table, &fib);
+     let mut sect_ends: Vec<u32> = sects.iter().map(|s| s.end_cp).collect();
+     sect_ends.sort_unstable();
+-    let ctx = WalkCtx { notes: &note_links, marks: &marks, sect_ends: &sect_ends, ..ctx };
++    let ctx = WalkCtx { notes: &note_links, comments: &comment_links, marks: &marks, sect_ends: &sect_ends, ..ctx };
+ 
+     // Sections: each section's properties attach to the paragraph that ends it (its story of
+     // header/footer parts included); the section reaching the end of the text is the final one.
+@@ -479,6 +502,7 @@
+         raw_styles: &content.styles,
+         sheet: &sheet,
+         notes: &[],
++        comments: &[],
+         marks: &[],
+         drawn: &[],
+         sect_ends: &[],
+@@ -557,6 +581,30 @@
+     Some((base.checked_add(a)?, base.checked_add(b)?))
+ }
+ 
++// LOCAL CHANGE (xxun S01).
++/// `sprmPHugePapx`, and `sprmPTableProps`, the opcode older writers give it.
++const P_HUGE_PAPX: u16 = 0x6646;
++const P_TABLE_PROPS: u16 = 0x6645;
++
++// LOCAL CHANGE (xxun S01).
++/// The grpprl a PAPX stands for when it is too large for a formatting page.
++///
++/// A PAPX has at most 488 bytes in its FKP. Past that — in practice the row-end mark of a
++/// table of eight columns or more, whose `sprmTDefTable` alone takes 20 bytes a cell — the
++/// writer stores the grpprl in the Data stream and leaves `sprmPHugePapx` in the PAPX, whose
++/// operand is the offset of a `PrcData` there: `cbGrpprl` (i16) then the grpprl, which
++/// replaces the PAPX's own ([MS-DOC] §2.6.2, §2.9.208). A reader that does not follow it
++/// never sees that the mark ends a row (`sprmPFTtp`) nor the row's cells, and the table's
++/// rows run together into one.
++fn huge_papx<'a>(papx: &[u8], data: &'a [u8]) -> Option<&'a [u8]> {
++    let prl = sprm::iter(papx).find(|p| p.op == P_HUGE_PAPX || p.op == P_TABLE_PROPS)?;
++    let &[b0, b1, b2, b3, ..] = prl.operand else { return None };
++    let at = u32::from_le_bytes([b0, b1, b2, b3]) as usize;
++    let cb = i16::from_le_bytes([*data.get(at)?, *data.get(at.checked_add(1)?)?]);
++    let cb = usize::try_from(cb).ok()?;
++    data.get(at.checked_add(2)?..at.checked_add(2)?.checked_add(cb)?)
++}
++
+ /// Everything the walker needs besides its CP range.
+ struct WalkCtx<'a> {
+     word: &'a [u8],
+@@ -569,6 +617,9 @@
+     sheet: &'a StyleSheet,
+     /// (reference CP in the main document, kind, part id) for notes.
+     notes: &'a [(u32, NoteKind, u32)],
++    // LOCAL CHANGE (xxun S04).
++    /// (mark CP in the main document, comment id), sorted by CP.
++    comments: &'a [(u32, u32)],
+     /// Bookmark boundaries (main-document CPs), sorted for a sequential walk.
+     marks: &'a [(u32, notes::Mark)],
+     /// Floating shapes and pictures by anchor CP (absolute), sorted.
+@@ -712,10 +763,22 @@
+                 if !ctx.paragraphs.spend() {
+                     break;
+                 }
++                // LOCAL CHANGE (xxun S03): a paragraph mark inside the result of a table of
++                // contents (or an index) ends an entry. The result is one string; without the
++                // mark, an entry's page number runs into the next entry's first word.
++                if let Some(f) = field.as_mut()
++                    && f.nested_code == 0
++                    && f.lists_entries()
++                    && let Some(result) = f.sep.as_mut()
++                {
++                    result.push('\n', CharProps::default());
++                }
+                 // Paragraph mark: its PAPX covers the FC range of the paragraph it ends, so
+                 // querying at the mark's own FC finds that paragraph's properties.
+                 let fc_mark = ctx.pieces.fc_of_cp(cp).unwrap_or(0);
+                 let (istd, papx) = ctx.papx_bins.papx(ctx.word, fc_mark);
++                // LOCAL CHANGE (xxun S01): follow sprmPHugePapx into the Data stream.
++                let papx = huge_papx(papx, ctx.data).unwrap_or(papx);
+                 // The Prm of the piece holding the mark adds its paragraph sprms after the PAPX's
+                 // ([MS-DOC] §2.4.6.1, step 5), as Word 6/95's fast saves record a paragraph change.
+                 let extra = prm_paragraph_sprms(ctx.pieces.piece_prm(cp), ctx.work);
+@@ -740,6 +803,8 @@
+                 let row = row.is_table().then(|| Box::new(row));
+                 let mut ilvl = 0u8;
+                 let mut ilfo = 0i32;
++                // LOCAL CHANGE (xxun S08): the paragraph says "no list" itself.
++                let mut out_of_list = false;
+                 for prl in sprm::iter(papx) {
+                     if prl.op == P_ILVL {
+                         ilvl = prl.operand.first().copied().unwrap_or(0).min(8);
+@@ -750,6 +815,7 @@
+                             [b0, b1, ..] => i16::from_le_bytes([*b0, *b1]) as i32,
+                             _ => 0,
+                         };
++                        out_of_list = ilfo == 0;
+                         continue;
+                     }
+                     if prl.sgc() == 1 {
+@@ -758,6 +824,11 @@
+                 }
+                 if let Some(num) = num_of(ilfo) {
+                     pb.props.numbering = Some(NumRef { num, level: ilvl });
++                } else if out_of_list && pb.props.style.as_deref().and_then(|id| ctx.sheet.get(id)).is_some_and(|style| style.para.numbering.is_some()) {
++                    // LOCAL CHANGE (xxun S08): now that a style can put its paragraphs in a
++                    // list, a paragraph of that style whose own properties say list 0 is the
++                    // one left out of it (`NumRef::num` 0 removes what the style gives).
++                    pb.props.numbering = Some(NumRef { num: 0, level: 0 });
+                 }
+                 let fc = ctx.pieces.fc_of_cp(cp).unwrap_or(0);
+                 let chpx = ctx.chpx_bins.chpx(ctx.word, fc);
+@@ -783,8 +854,10 @@
+                 match field.as_mut() {
+                     Some(f) => {
+                         f.depth = f.depth.saturating_add(1);
++                        // LOCAL CHANGE (xxun S03): a field inside this one opens on its instruction.
++                        f.set_nested_code(true);
+                     }
+-                    None => field = Some(FieldBuild { depth: 1, instr: String::new(), sep: None, anchor: anchor_props(ctx, cp) }),
++                    None => field = Some(FieldBuild { depth: 1, instr: String::new(), sep: None, anchor: anchor_props(ctx, cp), nested_code: 0 }),
+                 }
+                 cp = cp.saturating_add(1);
+                 continue;
+@@ -795,6 +868,9 @@
+                     && f.sep.is_none()
+                 {
+                     f.sep = Some(FieldResult::default());
++                } else if let Some(f) = field.as_mut() {
++                    // LOCAL CHANGE (xxun S03): the inner field's result begins.
++                    f.set_nested_code(false);
+                 }
+                 cp = cp.saturating_add(1);
+                 continue;
+@@ -802,6 +878,8 @@
+             '\u{15}' => {
+                 if let Some(mut f) = field.take() {
+                     if f.depth > 1 {
++                        // LOCAL CHANGE (xxun S03): an inner field with no result ends in its instruction.
++                        f.set_nested_code(false);
+                         f.depth -= 1;
+                         field = Some(f);
+                     } else {
+@@ -859,6 +937,16 @@
+                     pb.objects.push(InlineObject::NoteRef { kind: *kind, id: *id, custom: String::new() });
+                 }
+             }
++            // LOCAL CHANGE (xxun S04): a comment's mark.
++            '\u{5}' => {
++                let at = ctx.comments.partition_point(|(c, _)| *c < cp);
++                if let Some((_, id)) = ctx.comments.get(at).filter(|(c, _)| *c == cp) {
++                    pb.push('\u{FFFC}', anchor_props(ctx, cp));
++                    pb.objects.push(InlineObject::CommentStart { id: *id });
++                    pb.push('\u{FFFC}', anchor_props(ctx, cp));
++                    pb.objects.push(InlineObject::CommentEnd { id: *id });
++                }
++            }
+             '\t' => push_formatted(&mut pb, cp, '\t', ctx, field.as_mut(), &mut fmt),
+             '\u{B}' => push_formatted(&mut pb, cp, '\n', ctx, field.as_mut(), &mut fmt),
+             '\u{C}' => push_formatted(&mut pb, cp, '\u{C}', ctx, field.as_mut(), &mut fmt),
+@@ -891,6 +979,32 @@
+     sep: Option<FieldResult>,
+     /// The begin character's revision marks, for the field object's anchor.
+     anchor: CharProps,
++    // LOCAL CHANGE (xxun S03).
++    /// One bit per field nested in this one (bit 0: depth 2) that is still in its
++    /// instruction. A table of contents holds a `PAGEREF` or a `HYPERLINK` field per entry:
++    /// their instructions are not part of what the outer field shows.
++    nested_code: u64,
++}
++
++// LOCAL CHANGE (xxun S03).
++impl FieldBuild {
++    /// Note that the innermost open nested field is, or is no longer, in its instruction.
++    /// Fields nested deeper than 65 levels are not tracked: their instructions stay in the text.
++    fn set_nested_code(&mut self, on: bool) {
++        let Some(bit) = self.depth.checked_sub(2).filter(|bit| *bit < 64) else { return };
++        if on {
++            self.nested_code |= 1 << bit;
++        } else {
++            self.nested_code &= !(1 << bit);
++        }
++    }
++
++    /// A field whose result is a list, one paragraph an entry: the paragraph marks inside it
++    /// are what tells the entries apart.
++    fn lists_entries(&self) -> bool {
++        let name = self.instr.trim_start();
++        ["TOC", "INDEX", "TOA", "BIBLIOGRAPHY"].iter().any(|kind| name.get(..kind.len()).is_some_and(|head| head.eq_ignore_ascii_case(kind)))
++    }
+ }
+ 
+ /// A field's cached result: its text and, as runs, the formatting of that text. A run is added
+@@ -998,7 +1112,7 @@
+ /// is the negation of one and keeps the paragraph's own indents, which we do by leaving the
+ /// level's indents out of the paragraph (they never enter `ParaProps` anyway). 0 and 0xF801
+ /// mean "not in a list".
+-fn num_of(ilfo: i32) -> Option<u32> {
++pub(crate) fn num_of(ilfo: i32) -> Option<u32> {
+     match ilfo {
+         0x0001..=0x07FE | -0x07FE..=-1 => Some(ilfo.unsigned_abs()),
+         _ => None,
+@@ -1066,6 +1180,8 @@
+         }
+     }
+     match field {
++        // LOCAL CHANGE (xxun S03): the instruction of a field nested in the result is not shown.
++        Some(f) if f.sep.is_some() && f.nested_code != 0 => {}
+         Some(f) => match f.sep.as_mut() {
+             // Inside a field, characters are recorded for the field object instead of shown;
+             // `finish_field` emits the visible text (hyperlink runs or one object anchor).
+--- upstream/src/notes.rs
++++ xxun/src/notes.rs
+@@ -33,6 +33,75 @@
+     out
+ }
+ 
++// LOCAL CHANGE (xxun S04).
++/// A comment as the file holds it: where its mark is in the main document, the range of its
++/// text in the comment subdocument, and who wrote it.
++pub(crate) struct RawComment {
++    pub(crate) cp: u32,
++    pub(crate) story: (u32, u32),
++    pub(crate) initials: String,
++    pub(crate) author: String,
++}
++
++// LOCAL CHANGE (xxun S04).
++/// The comments of a document ([MS-DOC] §2.8.5 `PlcfandRef`, §2.8.6 `PlcfandTxt`, §2.9.4
++/// `ATRDPre10`, §2.9.105 `GrpXstAtnOwners`).
++///
++/// `PlcfandRef` has a CP per comment — the comment's mark in the text, U+0005 — and for each a
++/// 30-byte `ATRDPre10`: the author's initials (a length and up to nine UTF-16 units, in twenty
++/// bytes), the author's index in the list of authors, and a bookmark tag that is not read here.
++/// `PlcfandTxt` has the ranges of the comments' texts in the comment subdocument, in the same
++/// order. The authors are a run of length-prefixed UTF-16 strings.
++///
++/// As for notes, a text range that starts before the end of the last one kept is dropped, so
++/// that a hostile table cannot make many comments of the same text.
++pub(crate) fn parse_comments(table: &[u8], fib: &crate::fib::Fib) -> Vec<RawComment> {
++    const ATRD: usize = 30;
++    let Some((fc, lcb)) = fib.pair(crate::fib::pair::PLCF_AND_REF) else { return Vec::new() };
++    let Some(plc) = table.get(fc as usize..(fc as usize).saturating_add(lcb as usize)) else { return Vec::new() };
++    let n = plc.len().saturating_sub(4) / (4 + ATRD);
++    if n == 0 || n > MAX {
++        return Vec::new();
++    }
++    let txts = fib.pair(crate::fib::pair::PLCF_AND_TXT).and_then(|(fc, lcb)| plc_of(table, fc, lcb, 0)).unwrap_or_default();
++    let authors = fib.pair(crate::fib::pair::GRP_XST_ATN_OWNERS).map(|(fc, lcb)| xst_run(table, fc, lcb)).unwrap_or_default();
++    let u16_at = |bytes: &[u8], at: usize| bytes.get(at..at + 2).map(|b| u16::from_le_bytes([b[0], b[1]]));
++    let mut out = Vec::new();
++    let mut kept_to = 0u32;
++    for i in 0..n {
++        let Some(cp) = plc.get(i * 4..i * 4 + 4).map(|b| u32::from_le_bytes([b[0], b[1], b[2], b[3]])) else { break };
++        let Some(atrd) = plc.get((n + 1) * 4 + i * ATRD..(n + 1) * 4 + (i + 1) * ATRD) else { break };
++        let (Some(&a), Some(&b)) = (txts.get(i), txts.get(i + 1)) else { break };
++        if b <= a || a < kept_to {
++            continue;
++        }
++        kept_to = b;
++        let cch = usize::from(u16_at(atrd, 0).unwrap_or(0)).min(9);
++        let initials: Vec<u16> = (0..cch).filter_map(|k| u16_at(atrd, 2 + k * 2)).collect();
++        let author = u16_at(atrd, 20).and_then(|ibst| authors.get(usize::from(ibst))).cloned().unwrap_or_default();
++        out.push(RawComment { cp, story: (a, b), initials: String::from_utf16_lossy(&initials), author });
++    }
++    out
++}
++
++// LOCAL CHANGE (xxun S04).
++/// Strings stored one after another, each a UTF-16 length and that many units (`Xst`).
++pub(crate) fn xst_run(table: &[u8], fc: u32, lcb: u32) -> Vec<String> {
++    let Some(bytes) = table.get(fc as usize..(fc as usize).saturating_add(lcb as usize)) else { return Vec::new() };
++    let mut out = Vec::new();
++    let mut at = 0usize;
++    while let Some(len) = bytes.get(at..at + 2).map(|b| usize::from(u16::from_le_bytes([b[0], b[1]]))) {
++        let Some(text) = bytes.get(at + 2..at + 2 + len * 2) else { break };
++        let units: Vec<u16> = text.as_chunks::<2>().0.iter().map(|b| u16::from_le_bytes(*b)).collect();
++        out.push(String::from_utf16_lossy(&units));
++        at += 2 + len * 2;
++        if out.len() >= MAX {
++            break;
++        }
++    }
++    out
++}
++
+ /// The CPs of a PLC (the trailing element is a limit and is kept so callers can pair
+ /// range ends) plus the data-element size check. Returns the CPs only.
+ fn plc_of(table: &[u8], fc: u32, lcb: u32, data_size: usize) -> Option<Vec<u32>> {
+--- upstream/src/piece.rs
++++ xxun/src/piece.rs
+@@ -295,7 +295,19 @@
+                 // 8-bit, one byte per character at fc, in its run's code page.
+                 let at = (p.fc as usize).checked_add(off);
+                 return match at.and_then(|a| Some((u32::try_from(a).ok()?, *word.get(a)?))) {
+-                    Some((a, b)) => Ok((byte_char(p.code_page.unwrap_or_else(|| self.code_page_at(a)), b), 1)),
++                    Some((a, b)) => {
++                        let code_page = p.code_page.unwrap_or_else(|| self.code_page_at(a));
++                        // LOCAL CHANGE (xxun S32): an East Asian code page stores a character as
++                        // one byte or as a lead and a trail byte, and Word 6.0/95 counts a CP for
++                        // each byte. The walk reads forward from a paragraph's start, so a lead
++                        // byte met here begins a character: it is read with the byte after it,
++                        // and covers both CPs — as a surrogate pair does in UTF-16 text.
++                        if !b.is_ascii() && craft_codepage::is_multibyte_code_page(code_page) {
++                            let trail = if cp.saturating_add(1) < next { word.get(a as usize + 1).copied() } else { None };
++                            return Ok(multibyte_char(code_page, b, trail));
++                        }
++                        Ok((byte_char(code_page, b), 1))
++                    }
+                     None => Err(next),
+                 };
+             }
+@@ -361,6 +373,36 @@
+ /// Windows' code page number for symbol fonts (CP_SYMBOL).
+ pub(crate) const SYMBOL_CODE_PAGE: u16 = 42;
+ 
++/// LOCAL CHANGE (xxun S32). The character a non-ASCII byte of an East Asian code page begins,
++/// and the bytes it takes: the byte alone when it is a character by itself (half-width katakana
++/// in Shift-JIS), else the byte with its trail. Bytes that are no character read as U+FFFD, one
++/// at a time, so that what follows is still read.
++fn multibyte_char(code_page: u16, lead: u8, trail: Option<u8>) -> (char, u32) {
++    let Some(encoding) = craft_codepage::multibyte_encoding_name(code_page).and_then(|name| encoding_rs::Encoding::for_label(name.as_bytes())) else {
++        return ('\u{FFFD}', 1);
++    };
++    let one = |bytes: &[u8]| -> Option<char> {
++        let (text, malformed) = encoding.decode_without_bom_handling(bytes);
++        let mut chars = text.chars();
++        match (chars.next(), chars.next(), malformed) {
++            (Some(c), None, false) => Some(c),
++            _ => None,
++        }
++    };
++    // The one entry of Microsoft's cp950 table the web's Big5 reads otherwise (xxun
++    // tests/codepages.rs holds the comparison of all four tables).
++    if code_page == 950 && (lead, trail) == (0xF9, Some(0xFE)) {
++        return ('\u{2593}', 2);
++    }
++    if let Some(c) = one(&[lead]) {
++        return (c, 1);
++    }
++    match trail.and_then(|trail| one(&[lead, trail])) {
++        Some(c) => (c, 2),
++        None => ('\u{FFFD}', 1),
++    }
++}
++
+ /// One byte of 8-bit text in `code_page`. The East Asian code pages store a character as a lead
+ /// and a trail byte, which one CP per byte can't represent, so their bytes above ASCII read as
+ /// U+FFFD rather than as unrelated Windows-1252 letters.
+--- upstream/src/table.rs
++++ xxun/src/table.rs
+@@ -17,6 +17,14 @@
+ const P_TTP: u16 = 0x2417;
+ /// `sprmPItap`: table depth (we only model depth 1; deeper rows fall back to paragraphs).
+ const P_ITAP: u16 = 0x6649;
++// LOCAL CHANGE (xxun S08).
++/// `sprmPFInnerTableCell` and `sprmPFInnerTtp`: in a table inside a cell, the paragraph mark
++/// that ends a cell and the one that ends a row. (Only the outermost table has cell marks of
++/// its own, U+0007; a nested one borrows ordinary paragraph marks and flags them.)
++const P_INNER_CELL: u16 = 0x244B;
++const P_INNER_TTP: u16 = 0x244C;
++/// Deepest table in a table that is rebuilt; past it the text is kept as paragraphs.
++const MAX_TABLE_DEPTH: u32 = 16;
+ 
+ // Table sprms ([MS-DOC] §2.6.3).
+ const T_JC: u16 = 0x5400;
+@@ -44,6 +52,9 @@
+ const T_SET_SHD: u16 = 0xD62D;
+ const T_CANT_SPLIT: u16 = 0x3466;
+ const T_CELL_WIDTH: u16 = 0xD635;
++// LOCAL CHANGE (xxun S30): the default margins of a table's cells, and its indent.
++const T_CELL_PADDING_DEFAULT: u16 = 0xD634;
++const T_WIDTH_INDENT: u16 = 0xF661;
+ 
+ /// Most grid columns we build from a `sprmTDefTable` (the model's own cap is 63; one more
+ /// edge is fine but merged rows can sum spans slightly over, so clamp when assembling).
+@@ -56,6 +67,9 @@
+     pub(crate) ttp: bool,
+     /// The mark itself was 0x07 (a cell end), set by the walker.
+     pub(crate) cell_mark: bool,
++    // LOCAL CHANGE (xxun S08): the marks of a table inside a cell.
++    inner_cell: bool,
++    inner_ttp: bool,
+     /// Table depth from `sprmPItap` (0 or 1 supported; deeper tables degrade to paragraphs).
+     pub(crate) depth: u32,
+     /// Cell-edge positions (points) from `sprmTDefTable` — [MS-DOC] defines them per row,
+@@ -68,6 +82,8 @@
+     cant_split: bool,
+     align: Option<Align>,
+     indent: Option<f32>,
++    // LOCAL CHANGE (xxun S30): the cells' default margins (top, left, bottom, right), points.
++    cell_margins: Option<[f32; 4]>,
+     borders: Option<Borders>,
+     /// Horizontal merges: (itcFirst, itcLim) cell-index ranges.
+     merges: Vec<(u8, u8)>,
+@@ -79,6 +95,8 @@
+     widths: Vec<(u8, f32)>,
+     width_pcts: Vec<(u8, f32)>,
+     valign: Vec<(u8, VAlign)>,
++    // LOCAL CHANGE (xxun S01): each cell's own borders, from its TC80.
++    cell_borders: Vec<(u8, Borders)>,
+ }
+ 
+ /// Read the table context out of a paragraph mark's PAPX grpprl.
+@@ -132,6 +150,9 @@
+     let mut r = RowInfo::default();
+     let mut gap_half: Option<i16> = None;
+     let mut dxa_left: Option<i16> = None;
++    // LOCAL CHANGE (xxun S30)
++    let mut width_indent: Option<f32> = None;
++    let mut padding: [Option<f32>; 4] = [None; 4];
+     for prl in sprm::iter(papx) {
+         // The membership sprms are paragraph sprms (sgc 1); the rest here are table sprms
+         // (sgc 5), so match opcodes directly.
+@@ -139,7 +160,14 @@
+             P_IN_TABLE => r.in_table = prl.operand.first().copied().unwrap_or(0) != 0,
+             P_TTP => r.ttp = prl.operand.first().copied().unwrap_or(0) != 0,
+             P_ITAP => r.depth = i32_of(&prl).unwrap_or(0).max(0) as u32,
+-            T_DEF_TABLE => r.edges = def_table_edges(prl.operand),
++            // LOCAL CHANGE (xxun S08).
++            P_INNER_CELL => r.inner_cell = prl.operand.first().copied().unwrap_or(0) != 0,
++            P_INNER_TTP => r.inner_ttp = prl.operand.first().copied().unwrap_or(0) != 0,
++            T_DEF_TABLE => {
++                r.edges = def_table_edges(prl.operand);
++                // LOCAL CHANGE (xxun S01): the cells' own descriptors.
++                def_table_cells(prl.operand, &mut r);
++            }
+             T_TABLE_HEADER => r.header = prl.operand.first().copied().unwrap_or(0) != 0,
+             T_CANT_SPLIT | T_CANT_SPLIT_90 => r.cant_split = prl.operand.first().copied().unwrap_or(0) != 0,
+             T_ROW_HEIGHT => {
+@@ -222,6 +250,27 @@
+                     set(&mut r.shading, (first + i) as u8, shd_rgb(b));
+                 }
+             }
++            // LOCAL CHANGE (xxun S30): [MS-DOC] sprmTCellPaddingDefault — cb, itcFirst, itcLim,
++            // the sides (1 top, 2 left, 4 bottom, 8 right), ftsWidth (3 = twips), wWidth.
++            // Word writes it in every row of a table whose cells have margins of their own
++            // (two entries: left and right, top and bottom); unread, every such table got the
++            // format's default of 5.4 pt a side, and a cell that was nearly full wrapped.
++            T_CELL_PADDING_DEFAULT => {
++                if let [_, _, _, sides, 3, w0, w1, ..] = prl.operand {
++                    let width = (i16::from_le_bytes([*w0, *w1]) as f32 / 20.0).clamp(0.0, 1584.0);
++                    for (bit, slot) in [(1u8, 0usize), (2, 1), (4, 2), (8, 3)] {
++                        if sides & bit != 0 {
++                            padding[slot] = Some(width);
++                        }
++                    }
++                }
++            }
++            // sprmTWidthIndent: ftsWidth, wWidth — the table's indent as the newer Words state it.
++            T_WIDTH_INDENT => {
++                if let [3, w0, w1, ..] = prl.operand {
++                    width_indent = Some((i16::from_le_bytes([*w0, *w1]) as f32 / 20.0).clamp(-1584.0, 1584.0));
++                }
++            }
+             T_CELL_WIDTH => {
+                 // Operand: cb (1 byte), itcFirst (1 byte), itcLim (1 byte), ftsWidth (1 byte), wWidth (2 bytes).
+                 // [MS-DOC] §2.9.290 sprmTCellWidth (0xD635).
+@@ -260,6 +309,16 @@
+         let gap = gap_half.unwrap_or(0) as f32 / 20.0;
+         r.indent = Some(((l as f32 / 20.0) - gap).clamp(-1584.0, 1584.0));
+     }
++    // LOCAL CHANGE (xxun S30): the indent the row states outright wins over the one worked
++    // out from its origin; the margins are the stated ones, a side left unsaid taking the
++    // half gap (left, right) or nothing (top, bottom), as Word reads the same row.
++    if width_indent.is_some() {
++        r.indent = width_indent;
++    }
++    if padding.iter().any(Option::is_some) {
++        let gap = gap_half.map_or(5.4, |g| (g as f32 / 20.0).clamp(0.0, 1584.0));
++        r.cell_margins = Some([padding[0].unwrap_or(0.0), padding[1].unwrap_or(gap), padding[2].unwrap_or(0.0), padding[3].unwrap_or(gap)]);
++    }
+     r
+ }
+ 
+@@ -273,17 +332,49 @@
+ }
+ 
+ /// Group consecutive in-table paragraphs into [`Table`] blocks; the rest pass through.
+-/// Rows that never close (or tables nested deeper than we model) degrade to paragraphs so
+-/// no text is lost.
++/// Rows that never close degrade to paragraphs so no text is lost.
+ pub(crate) fn assemble(paras: Vec<ParaOut>) -> Blocks {
++    assemble_at(paras, 1)
++}
++
++// LOCAL CHANGE (xxun S08).
++/// How deep in tables a paragraph is: 0 outside any, 1 in a table of the body, 2 in a table
++/// inside a cell of that one. `sprmPItap` says so; a file that predates it (Word 97) has only
++/// tables of depth 1, marked by `sprmPFInTable` or the cell mark.
++fn depth_of(p: &ParaOut) -> u32 {
++    p.row.as_ref().map_or(0, |info| info.depth.max(1))
++}
++
++// LOCAL CHANGE (xxun S08): `assemble` for the tables at `depth`. It was one loop for depth 1
++// that, on meeting a deeper paragraph, gave up on the whole table and returned its text as
++// paragraphs. A paragraph deeper than `depth` now belongs to a table inside the cell being
++// filled: the run of such paragraphs is assembled the same way one level down, and what it
++// makes goes into the cell. At depth 1 a cell ends with the cell mark and a row with
++// `sprmPFTtp`; deeper, with a paragraph mark flagged `sprmPFInnerTableCell` or
++// `sprmPFInnerTtp`.
++fn assemble_at(paras: Vec<ParaOut>, depth: u32) -> Blocks {
+     let mut out: Blocks = Vec::new();
++    // Paragraphs of a table inside the current cell, until one of this depth follows them.
++    let mut deeper: Vec<ParaOut> = Vec::new();
++    fn close_deeper(cell: &mut Blocks, deeper: &mut Vec<ParaOut>, depth: u32) {
++        if deeper.is_empty() {
++            return;
++        }
++        let inside = std::mem::take(deeper);
++        if depth < MAX_TABLE_DEPTH {
++            cell.extend(assemble_at(inside, depth + 1));
++        } else {
++            cell.extend(inside.into_iter().map(|p| para_block(p.para)));
++        }
++    }
+     let mut rows: Vec<Row> = Vec::new();
++    // LOCAL CHANGE (xxun S01): the cell edges of each row of `rows`, for `regrid`.
++    let mut row_edges: Vec<Vec<f32>> = Vec::new();
+     let mut cells: Vec<Cell> = Vec::new();
+     let mut cell: Blocks = Vec::new();
+     let mut grid: Vec<f32> = Vec::new();
+     let mut props = TableProps::default();
+     let mut open = false;
+-    let mut depth_seen = 0u32;
+ 
+     fn flush_cell(cells: &mut Vec<Cell>, cell: &mut Blocks) {
+         let mut blocks = std::mem::take(cell);
+@@ -311,6 +402,10 @@
+             if let Some((_, v)) = info.valign.iter().rfind(|(k, _)| *k == i) {
+                 c.props.valign = Some(*v);
+             }
++            // LOCAL CHANGE (xxun S01).
++            if let Some((_, b)) = info.cell_borders.iter().rfind(|(k, _)| *k == i) {
++                c.props.borders = Some(b.clone());
++            }
+         }
+         for &(a, b) in info.merges.iter().take(MAX_COLS) {
+             let a = a as usize;
+@@ -340,7 +435,8 @@
+             controls: Default::default(),
+         }
+     }
+-    fn flush_table(out: &mut Blocks, rows: &mut Vec<Row>, cells: &mut Vec<Cell>, cell: &mut Blocks, grid: &[f32], props: &TableProps, nested: bool) {
++    #[allow(clippy::too_many_arguments)]
++    fn flush_table(out: &mut Blocks, rows: &mut Vec<Row>, row_edges: &mut Vec<Vec<f32>>, cells: &mut Vec<Cell>, cell: &mut Blocks, grid: &[f32], props: &TableProps, nested: bool) {
+         if !cells.is_empty() || !cell.is_empty() {
+             flush_cell(cells, cell);
+             // A stray trailing row (no TTP of its own): size its cells from the grid.
+@@ -352,6 +448,11 @@
+             }
+             rows.push(stray);
+         }
++        // LOCAL CHANGE (xxun S01): one grid over the edges of every row.
++        row_edges.resize(rows.len(), Vec::new());
++        let regridded = if nested { None } else { regrid(rows, row_edges) };
++        let grid: &[f32] = regridded.as_deref().unwrap_or(grid);
++        row_edges.clear();
+         if rows.is_empty() {
+             return;
+         }
+@@ -374,9 +475,17 @@
+     }
+ 
+     for p in paras {
+-        let Some(info) = p.row else {
++        // LOCAL CHANGE (xxun S08): a paragraph of a table inside this cell waits for its run.
++        if depth_of(&p) > depth {
++            // (A cell may open on a table: the outer table is then open too.)
++            open = true;
++            deeper.push(p);
++            continue;
++        }
++        close_deeper(&mut cell, &mut deeper, depth);
++        let Some(info) = p.row.filter(|info| info.depth.max(1) >= depth) else {
+             if open {
+-                flush_table(&mut out, &mut rows, &mut cells, &mut cell, &grid, &props, depth_seen > 1);
++                flush_table(&mut out, &mut rows, &mut row_edges, &mut cells, &mut cell, &grid, &props, false);
+                 grid.clear();
+                 // Table props are per-table (first row carrying the sprm wins within the
+                 // table): reset the accumulator so one table's borders, align, indent and
+@@ -385,7 +494,6 @@
+                 // change history with its own 40-twip gap — inherited 5.4 pt margins).
+                 props = TableProps::default();
+                 open = false;
+-                depth_seen = 0;
+             }
+             out.push(para_block(p.para));
+             continue;
+@@ -393,7 +501,8 @@
+         if !open {
+             open = true;
+         }
+-        depth_seen = depth_seen.max(info.depth);
++        // LOCAL CHANGE (xxun S08): what ends a cell and a row at this depth.
++        let (cell_end, row_end) = if depth == 1 { (info.cell_mark, info.ttp) } else { (info.inner_cell || info.inner_ttp, info.inner_ttp) };
+         if grid.is_empty() {
+             // Column widths from the table's first `sprmTDefTable`.
+             grid = info.edges.windows(2).take(MAX_COLS).map(|w| (w[1] - w[0]).max(0.0)).collect();
+@@ -407,7 +516,11 @@
+         if props.indent.is_none() {
+             props.indent = info.indent;
+         }
+-        if info.cell_mark {
++        // LOCAL CHANGE (xxun S30)
++        if props.cell_margins.is_none() {
++            props.cell_margins = info.cell_margins;
++        }
++        if cell_end {
+             // A row-end (TTP) mark terminates the row. Word writes rows as N content
+             // cells each ended by their own cell mark, followed by an empty row-end mark
+             // that carries the row's TDefTable (the 3GPP change history: 8 content marks
+@@ -418,7 +531,7 @@
+             // column over. A TTP mark with content, or one short of the TDefTable's
+             // columns, still ends a real cell (rows without a TDefTable keep today's
+             // shape: the count is unknowable, so the mark always flushes).
+-            let row_end_only = info.ttp && p.para.text.is_empty() && cell.is_empty() && !info.edges.is_empty() && cells.len() + 1 >= info.edges.len();
++            let row_end_only = row_end && p.para.text.is_empty() && cell.is_empty() && !info.edges.is_empty() && cells.len() + 1 >= info.edges.len();
+             // ...but a row-end mark with no cells before it still makes a (one-cell) row.
+             let row_end_only = row_end_only && !cells.is_empty();
+             if !p.para.text.is_empty() {
+@@ -427,16 +540,19 @@
+             if !row_end_only {
+                 flush_cell(&mut cells, &mut cell);
+             }
+-            if info.ttp {
++            if row_end {
+                 let row = build_row(std::mem::take(&mut cells), &info);
+                 rows.push(row);
++                row_edges.resize(rows.len() - 1, Vec::new());
++                row_edges.push(info.edges.clone());
+             }
+         } else {
+             cell.push(para_block(p.para));
+         }
+     }
++    close_deeper(&mut cell, &mut deeper, depth);
+     if open {
+-        flush_table(&mut out, &mut rows, &mut cells, &mut cell, &grid, &props, depth_seen > 1);
++        flush_table(&mut out, &mut rows, &mut row_edges, &mut cells, &mut cell, &grid, &props, false);
+     }
+     out
+ }
+@@ -460,6 +576,116 @@
+     edges
+ }
+ 
++// LOCAL CHANGE (xxun S01).
++/// What the TC80s of a `sprmTDefTable` say of each cell ([MS-DOC] §2.9.321, TC80): the
++/// operand is cb u16, itcMac u8, itcMac+1 edges, then up to itcMac TC80s of 20 bytes —
++/// flags u16, wWidth u16, and the top, left, bottom and right borders as Brc80s. The flags
++/// carry the merges Word 97-2003 writes: `fFirstMerged`/`fMerged` for a run of cells merged
++/// across, `fVertRestart`/`fVertMerge` for a cell merged down, and the vertical alignment.
++/// An explicit sprm for the same cell (`sprmTVertMerge`, `sprmTVertAlign`) keeps the word.
++fn def_table_cells(operand: &[u8], r: &mut RowInfo) {
++    const F_FIRST_MERGED: u16 = 0x0001;
++    const F_MERGED: u16 = 0x0002;
++    const F_VERT_MERGE: u16 = 0x0020;
++    const F_VERT_RESTART: u16 = 0x0040;
++    let itc = (operand.get(2).copied().unwrap_or(0) as usize).min(MAX_COLS);
++    let cells = operand.get(3 + (itc + 1) * 2..).unwrap_or(&[]);
++    let mut run: Option<u8> = None;
++    for (i, tc) in cells.as_chunks::<20>().0.iter().take(itc).enumerate() {
++        let i = i as u8;
++        let flags = u16::from_le_bytes([tc[0], tc[1]]);
++        if flags & F_MERGED != 0 && run.is_some() {
++            // the run goes on: its end is pushed when it stops
++        } else {
++            if let Some(first) = run.take()
++                && i > first + 1
++                && r.merges.len() < MAX_COLS
++            {
++                r.merges.push((first, i));
++            }
++            if flags & F_FIRST_MERGED != 0 {
++                run = Some(i);
++            }
++        }
++        let vmerge = if flags & F_VERT_RESTART != 0 {
++            VMerge::Restart
++        } else if flags & F_VERT_MERGE != 0 {
++            VMerge::Continue
++        } else {
++            VMerge::None
++        };
++        if vmerge != VMerge::None && !r.vmerge.iter().any(|(k, _)| *k == i) {
++            r.vmerge.push((i, vmerge));
++        }
++        let valign = match (flags >> 7) & 3 {
++            1 => Some(VAlign::Center),
++            2 => Some(VAlign::Bottom),
++            _ => None,
++        };
++        if let Some(v) = valign
++            && !r.valign.iter().any(|(k, _)| *k == i)
++        {
++            r.valign.push((i, v));
++        }
++        // A Brc80 of zeros is "no border of the cell's own": the table's borders show.
++        let side = |n: usize| tc.get(4 + n * 4..8 + n * 4).filter(|b| b.iter().any(|x| *x != 0)).and_then(fmt::brc80);
++        let (top, left, bottom, right) = (side(0), side(1), side(2), side(3));
++        if top.is_some() || left.is_some() || bottom.is_some() || right.is_some() {
++            set(&mut r.cell_borders, i, Borders { top, left, bottom, right, ..Default::default() });
++        }
++    }
++    if let Some(first) = run
++        && (itc as u8) > first + 1
++        && r.merges.len() < MAX_COLS
++    {
++        r.merges.push((first, itc as u8));
++    }
++}
++
++// LOCAL CHANGE (xxun S01).
++/// One grid for a table whose rows each bring their own cell edges.
++///
++/// [MS-DOC] gives every row its own `sprmTDefTable`, and Word writes a merged cell as one
++/// wide cell: a row of three cells under a row of five has three pairs of edges, not five
++/// with a merge flag. The table's grid is then the union of every row's edges, and a cell
++/// spans the grid columns between its own two. Taking the first row's edges for the grid,
++/// and one column per cell, puts the cells of every other row in the wrong columns.
++///
++/// `row_edges[i]` are the edges of `rows[i]` (empty when the row brought none). Returns the
++/// new column widths, or `None` when the rows do not say enough to build a grid.
++fn regrid(rows: &mut [Row], row_edges: &[Vec<f32>]) -> Option<Vec<f32>> {
++    /// Edges closer than this (points) are one edge: rows of one table differ by a twip or two.
++    const SAME_EDGE: f32 = 0.75;
++    let mut all: Vec<f32> = row_edges.iter().flatten().copied().filter(|e| e.is_finite()).collect();
++    all.sort_by(f32::total_cmp);
++    let mut stops: Vec<f32> = Vec::new();
++    for e in all {
++        if stops.last().is_none_or(|last| e - *last > SAME_EDGE) {
++            stops.push(e);
++        }
++    }
++    if stops.len() < 2 || stops.len() - 1 > MAX_COLS {
++        return None;
++    }
++    let column_of = |edge: f32| stops.iter().position(|s| (edge - *s).abs() <= SAME_EDGE).or_else(|| stops.iter().rposition(|s| *s <= edge));
++    for (row, edges) in rows.iter_mut().zip(row_edges) {
++        // Cells before any merge: what the row's edges count.
++        let mut at = 0usize;
++        for cell in &mut row.cells {
++            let cells_merged = cell.props.span.max(1) as usize;
++            let (Some(left), Some(right)) = (edges.get(at), edges.get(at + cells_merged)) else { break };
++            if let (Some(a), Some(b)) = (column_of(*left), column_of(*right)) {
++                cell.props.span = (b.saturating_sub(a).max(1) as u32).min(MAX_COLS as u32);
++                if cell.props.width.is_none() && cell.props.width_pct.is_none() && right > left {
++                    cell.props.width = Some(right - left);
++                }
++            }
++            at += cells_merged;
++        }
++    }
++    Some(stops.windows(2).map(|w| (w[1] - w[0]).max(0.0)).collect())
++}
++
+ /// Table borders from `sprmTTableBorders80`: cb (0x18) then six Brc80s in the order top,
+ /// left, bottom, right, inside-horizontal, inside-vertical, read as paragraph borders are.
+ fn table_borders(operand: &[u8]) -> Option<Borders> {
+--- upstream/src/tests/word6.rs
++++ xxun/src/tests/word6.rs
+@@ -274,19 +274,146 @@
+     assert_eq!(texts(&d), ["Da Да"]);
+ }
+ 
+-/// Text in an East Asian code page (a Japanese font, charset 128: Shift-JIS) is refused, not
+-/// read a byte at a time into replacement characters (review of wordcraft#6345).
++/// LOCAL CHANGE (xxun S32). Text in an East Asian code page — a font of charset 128 (Shift-JIS),
++/// 134 (GBK), 136 (Big5) or 129 (UHC) — is read: a lead and a trail byte are one character, a
++/// half-width katakana is one byte, and ASCII beside them is itself. It was refused before
++/// ("East Asian text is not read yet"), with every Word 6.0/95 file that names such a font.
+ #[test]
+-fn east_asian_text_is_refused_not_lost() {
++fn east_asian_text_is_read_by_lead_and_trail_byte() {
++    let cases: &[(u8, &str, &[u8], &str)] = &[
++        (128, "MS Mincho", &b"\x8e\x6c\x94\xbc\x8a\xfa\x82\xcc\x94\x84\x8f\xe3\x8d\x82\xb6\xc0\xb6\xc5"[..], "四半期の売上高ｶﾀｶﾅ"),
++        (134, "SimSun", &b"\xbc\xec\xd0\xde\xbc\xc7\xc2\xbc\xa3\xac\xd6\xca\xc1\xbf\xd1\xe9\xca\xd5"[..], "检修记录，质量验收"),
++        (136, "MingLiU", &b"\xc0\xcb\xad\xd7\xb0\x4f\xbf\xfd\xa1\x41\xbd\xe8\xb6\x71\xc5\xe7\xa6\xac"[..], "檢修記錄，質量驗收"),
++        (129, "Batang", &b"\xba\xd0\xb1\xe2\x20\xb8\xc5\xc3\xe2"[..], "분기 매출"),
++    ];
++    for (charset, font, bytes, expected) in cases {
++        let fonts: &[(u8, &str)] = &[(0, "Times New Roman"), (*charset, font)];
++        // "Q3 " in the Western font, then the East Asian text in font 1, then " 12" in font 0.
++        let mut text = b"Q3 ".to_vec();
++        text.extend_from_slice(bytes);
++        text.extend_from_slice(b" 12\r");
++        let (lo, hi) = (3u32, 3 + bytes.len() as u32);
++        let runs: &[(u32, u32, &[u8])] = &[(0, lo, &[]), (lo, hi, &[0x5D, 0x01, 0x00]), (hi, hi + 4, &[])];
++        let d = Doc6 { text: &text, fonts, runs, ..Default::default() };
++        assert_eq!(texts(&d), [format!("Q3 {expected} 12")], "charset {charset}");
++    }
++    // A lead byte followed by what is no trail byte: a replacement character, and the text after
++    // it is still read.
+     let fonts: &[(u8, &str)] = &[(0, "Times New Roman"), (128, "MS Mincho")];
++    let runs: &[(u32, u32, &[u8])] = &[(0, 4, &[0x5D, 0x01, 0x00]), (4, 7, &[])];
++    let d = Doc6 { text: b"\x93\xfa\x93 ok\r", fonts, runs, ..Default::default() };
++    assert_eq!(texts(&d), ["日\u{FFFD} ok"]);
++    // Big5's F9 FE is what Windows' cp950 says it is, not what the web's Big5 says.
++    let fonts: &[(u8, &str)] = &[(0, "Times New Roman"), (136, "MingLiU")];
+     let runs: &[(u32, u32, &[u8])] = &[(0, 2, &[0x5D, 0x01, 0x00]), (2, 3, &[])];
+-    let d = Doc6 { text: b"\x93\xfa\r", fonts, runs, ..Default::default() };
+-    assert!(matches!(read(&word6_file(&d)), Err(DocbinError::NotWord(e)) if e.contains("East Asian")));
+-    // The same file in a Western font still opens.
++    let d = Doc6 { text: b"\xf9\xfe\r", fonts, runs, ..Default::default() };
++    assert_eq!(texts(&d), ["\u{2593}"]);
++    let fonts: &[(u8, &str)] = &[(0, "Times New Roman"), (128, "MS Mincho")];
++    // The same bytes in a Western font are Windows-1252 letters, as before.
+     let d = Doc6 { text: b"\x93\xfa\r", fonts, runs: &[], ..Default::default() };
+     assert_eq!(texts(&d).len(), 1);
+ }
+ 
++/// LOCAL CHANGE (xxun S33). Text no font or language labels: a hint decides it, else a guess
++/// from the bytes when there are enough, else Windows-1252 — and the decision is reported once.
++#[test]
++fn unlabelled_text_takes_the_hint_or_a_guess() {
++    // One font with the ANSI charset, no language anywhere: nothing in the file says.
++    let fonts: &[(u8, &str)] = &[(0, "Tms Rmn")];
++    let cases: &[(u16, &[u8], &str)] = &[
++        (936, &b"\xbc\xec\xd0\xde\xbc\xc7\xc2\xbc\xcf\xd4\xca\xbe\xa3\xac\xb1\xbe\xbc\xbe\xb6\xc8\xd3\xaa\xd2\xb5\xca\xd5\xc8\xeb\xcd\xac\xb1\xc8\xd4\xf6\xb3\xa4\xb0\xd9\xb7\xd6\xd6\xae\xca\xae\xb6\xfe\xa1\xa3\xd6\xca\xc1\xbf\xd1\xe9\xca\xd5\xd2\xd1\xbe\xad\xcd\xea\xb3\xc9\xa3\xac\xbc\xbc\xca\xf5\xbd\xbb\xb5\xd7\xca\xe9\xd2\xd1\xcc\xe1\xbd\xbb\xc9\xf3\xbc\xc6\xb2\xbf\xc3\xc5\xa1\xa3"[..], "检修记录显示，本季度营业收入同比增长百分之十二。质量验收已经完成，技术交底书已提交审计部门。"),
++        (932, &b"\x8el\x94\xbc\x8a\xfa\x82\xcc\x94\x84\x8f\xe3\x8d\x82\x82\xcd\x91O\x94N\x93\xaf\x8a\xfa\x94\xe4\x82\xc5\x91\x9d\x89\xc1\x82\xb5\x82\xdc\x82\xb5\x82\xbd\x81B\x95i\x8e\xbf\x8c\x9f\x8d\xb8\x82\xcd\x8a\xae\x97\xb9\x82\xb5\x81A\x8bZ\x8fp\x95\xb6\x8f\x91\x82\xcd\x8a\xc4\x8d\xb8\x95\x94\x96\xe5\x82\xc9\x92\xf1\x8fo\x82\xb3\x82\xea\x82\xdc\x82\xb5\x82\xbd\x81B"[..], "四半期の売上高は前年同期比で増加しました。品質検査は完了し、技術文書は監査部門に提出されました。"),
++        (950, &b"\xc0\xcb\xad\xd7\xb0O\xbf\xfd\xc5\xe3\xa5\xdc\xa1A\xa5\xbb\xa9u\xab\xd7\xc0\xe7\xb7~\xa6\xac\xa4J\xa6P\xa4\xf1\xbcW\xaa\xf8\xa6\xca\xa4\xc0\xa4\xa7\xa4Q\xa4G\xa1C\xbd\xe8\xb6q\xc5\xe7\xa6\xac\xa4w\xb8g\xa7\xb9\xa6\xa8\xa1A\xa7\xde\xb3N\xa5\xe6\xa9\xb3\xae\xd1\xa4w\xb4\xa3\xa5\xe6\xbcf\xadp\xb3\xa1\xaa\xf9\xa1C"[..], "檢修記錄顯示，本季度營業收入同比增長百分之十二。質量驗收已經完成，技術交底書已提交審計部門。"),
++        (949, &b"\xba\xd0\xb1\xe2 \xb8\xc5\xc3\xe2\xc0\xba \xc0\xfc\xb3\xe2 \xb5\xbf\xb1\xe2 \xb4\xeb\xba\xf1 \xc1\xf5\xb0\xa1\xc7\xdf\xbd\xc0\xb4\xcf\xb4\xd9. \xc7\xb0\xc1\xfa \xb0\xcb\xbb\xe7\xb0\xa1 \xbf\xcf\xb7\xe1\xb5\xc7\xbe\xfa\xb0\xed \xb1\xe2\xbc\xfa \xb9\xae\xbc\xad\xb0\xa1 \xb0\xa8\xbb\xe7 \xba\xce\xbc\xad\xbf\xa1 \xc1\xa6\xc3\xe2\xb5\xc7\xbe\xfa\xbd\xc0\xb4\xcf\xb4\xd9."[..], "분기 매출은 전년 동기 대비 증가했습니다. 품질 검사가 완료되었고 기술 문서가 감사 부서에 제출되었습니다."),
++        (1251, &b"\xca\xe2\xe0\xf0\xf2\xe0\xeb\xfc\xed\xe0\xff \xe2\xfb\xf0\xf3\xf7\xea\xe0 \xe2\xfb\xf0\xee\xf1\xeb\xe0 \xed\xe0 \xe4\xe2\xe5\xed\xe0\xe4\xf6\xe0\xf2\xfc \xef\xf0\xee\xf6\xe5\xed\xf2\xee\xe2 \xef\xee \xf1\xf0\xe0\xe2\xed\xe5\xed\xe8\xfe \xf1 \xef\xf0\xee\xf8\xeb\xfb\xec \xe3\xee\xe4\xee\xec. \xcf\xf0\xee\xe2\xe5\xf0\xea\xe0 \xea\xe0\xf7\xe5\xf1\xf2\xe2\xe0 \xe7\xe0\xe2\xe5\xf0\xf8\xe5\xed\xe0."[..], "Квартальная выручка выросла на двенадцать процентов по сравнению с прошлым годом. Проверка качества завершена."),
++    ];
++    for (code_page, bytes, expected) in cases {
++        let mut text = bytes.to_vec();
++        text.push(b'\r');
++        let d = Doc6 { text: &text, fonts, ..Default::default() };
++        // Asked: that code page, said to be asked.
++        crate::set_code_page_hint(Some(*code_page));
++        assert_eq!(texts(&d), [expected.to_string()], "hint {code_page}");
++        let decision = crate::take_code_page_decision().expect("a decision");
++        assert_eq!((decision.code_page, decision.source), (*code_page, crate::CodePageSource::Hint));
++        assert!(decision.bytes > 20);
++        assert_eq!(crate::take_code_page_decision(), None, "reported once");
++        // Not asked: guessed from a paragraph of running text.
++        crate::set_code_page_hint(None);
++        assert_eq!(texts(&d), [expected.to_string()], "guess for {code_page}");
++        let decision = crate::take_code_page_decision().expect("a decision");
++        assert_eq!((decision.code_page, decision.source), (*code_page, crate::CodePageSource::Guessed));
++    }
++    // Western text with accents: Windows-1252, as before, and nothing to report.
++    let d = Doc6 { text: b"Le caf\xe9 de la Gr\xf6\xdfe: d\xe9j\xe0 vu \xe0 Z\xfcrich, o\xf9 l'\xe9l\xe8ve a \xe9t\xe9 re\xe7u. Se\xf1or Mu\xf1oz est\xe1 aqu\xed.\r", fonts, ..Default::default() };
++    assert_eq!(texts(&d), ["Le café de la Größe: déjà vu à Zürich, où l'élève a été reçu. Señor Muñoz está aquí."]);
++    assert_eq!(crate::take_code_page_decision(), None);
++    // Too little to guess from: Windows-1252, silently.
++    let d = Doc6 { text: b"\xd6\xd0\xce\xc4\r", fonts, ..Default::default() };
++    assert_eq!(texts(&d), ["ÖÐÎÄ"]);
++    assert_eq!(crate::take_code_page_decision(), None);
++    // ...and the same four bytes with a hint are the two characters they were.
++    crate::set_code_page_hint(Some(936));
++    assert_eq!(texts(&d), ["中文"]);
++    // A hint never replaces what the file says: a font of the Cyrillic charset stays Cyrillic.
++    let runs: &[(u32, u32, &[u8])] = &[(0, 2, &[0x5D, 0x01, 0x00]), (2, 3, &[])];
++    let d = Doc6 { text: b"\xC4\xE0\r", fonts: FONTS, runs, ..Default::default() };
++    assert_eq!(texts(&d), ["Да"]);
++    assert_eq!(crate::take_code_page_decision(), None, "all of it was labelled");
++    // A code page that is none is no hint.
++    crate::set_code_page_hint(Some(12345));
++    let d = Doc6 { text: b"caf\xe9\r", fonts, ..Default::default() };
++    assert_eq!(texts(&d), ["café"]);
++    crate::set_code_page_hint(None);
++}
++
++/// LOCAL CHANGE (xxun S33). A guess must not break what was right: Western text in several
++/// languages, long and short, and a line of symbols, stay Windows-1252 with nothing reported.
++#[test]
++fn western_text_is_not_guessed_into_another_code_page() {
++    let fonts: &[(u8, &str)] = &[(0, "Tms Rmn")];
++    let cases: &[(&[u8], &str)] = &[
++        (&b"Die Gr\xf6\xdfe des Geb\xe4udes \xfcbertrifft alle Erwartungen; die Pr\xfcfung wurde f\xfcr n\xe4chste Woche angek\xfcndigt."[..], "Die Größe des Gebäudes übertrifft alle Erwartungen; die Prüfung wurde für nächste Woche angekündigt."),
++        (&b"L'\xe9l\xe8ve a \xe9t\xe9 re\xe7u \xe0 l'\xe9cole apr\xe8s avoir pr\xe9sent\xe9 un m\xe9moire tr\xe8s d\xe9taill\xe9 sur les for\xeats."[..], "L'élève a été reçu à l'école après avoir présenté un mémoire très détaillé sur les forêts."),
++        (&b"El se\xf1or Mu\xf1oz present\xf3 la informaci\xf3n t\xe9cnica en la reuni\xf3n de ma\xf1ana; \xbfest\xe1 todo seg\xfan lo previsto?"[..], "El señor Muñoz presentó la información técnica en la reunión de mañana; ¿está todo según lo previsto?"),
++        (&b"A avalia\xe7\xe3o t\xe9cnica da opera\xe7\xe3o n\xe3o est\xe1 conclu\xedda; as conclus\xf5es ser\xe3o apresentadas amanh\xe3 \xe0 dire\xe7\xe3o."[..], "A avaliação técnica da operação não está concluída; as conclusões serão apresentadas amanhã à direção."),
++        (&b"F\xf6retaget \xf6kade f\xf6rs\xe4ljningen under \xe5ret; ledningen \xe4r n\xf6jd och f\xf6resl\xe5r en h\xf6gre utdelning p\xe5 st\xe4mman."[..], "Företaget ökade försäljningen under året; ledningen är nöjd och föreslår en högre utdelning på stämman."),
++        (&b"La societ\xe0 ha gi\xe0 comunicato che l'attivit\xe0 proseguir\xe0; pi\xf9 di met\xe0 delle unit\xe0 \xe8 stata verificata."[..], "La società ha già comunicato che l'attività proseguirà; più di metà delle unità è stata verificata."),
++        (&b"\xc5rsregnskabet er godkendt af bestyrelsen; for\xf8gelsen skyldes h\xf8jere indt\xe6gter p\xe5 de \xf8vrige omr\xe5der."[..], "Årsregnskabet er godkendt af bestyrelsen; forøgelsen skyldes højere indtægter på de øvrige områder."),
++        (&b"M\xfcller & S\xf6hne \x97 Stra\xdfe 12, Z\xfcrich. Gesch\xe4ftsf\xfchrer: J\xfcrgen M\xfcller."[..], "Müller & Söhne — Straße 12, Zürich. Geschäftsführer: Jürgen Müller."),
++        (&b"R\xe9sum\xe9 \x97 na\xefve caf\xe9, d\xe9j\xe0 vu."[..], "Résumé — naïve café, déjà vu."),
++        (&b"Price: \xa31,200 \x95 \x801,350 \x95 \xa5150,000 \x97 \x93quoted\x94 \x91as is\x92 \xa9 1995 \xae \x99 \xbd \xbc \xb0C \xb1 \xb5m"[..], "Price: £1,200 • €1,350 • ¥150,000 — “quoted” ‘as is’ © 1995 ® ™ ½ ¼ °C ± µm"),
++    ];
++    crate::set_code_page_hint(None);
++    for (bytes, expected) in cases {
++        let mut text = bytes.to_vec();
++        text.push(b'\r');
++        let d = Doc6 { text: &text, fonts, ..Default::default() };
++        assert_eq!(texts(&d), [expected.to_string()]);
++        assert_eq!(crate::take_code_page_decision(), None, "{expected}");
++    }
++}
++
++/// LOCAL CHANGE (xxun S33). Writes the Word 6.0/95 files xxun's own tests convert
++/// (`tests/fixtures/word6/`): run with `XXUN_WORD6_FIXTURES=<dir> cargo test -p xxun-docbin
++/// -- --ignored writes_the_fixtures`.
++#[test]
++#[ignore = "writes files; see the comment"]
++fn writes_the_fixtures() {
++    let dir = std::path::PathBuf::from(std::env::var("XXUN_WORD6_FIXTURES").expect("XXUN_WORD6_FIXTURES"));
++    let ansi: &[(u8, &str)] = &[(0, "Tms Rmn")];
++    // GBK that nothing labels, enough to guess from.
++    let d = Doc6 { text: b"\xbc\xec\xd0\xde\xbc\xc7\xc2\xbc\xcf\xd4\xca\xbe\xa3\xac\xb1\xbe\xbc\xbe\xb6\xc8\xd3\xaa\xd2\xb5\xca\xd5\xc8\xeb\xcd\xac\xb1\xc8\xd4\xf6\xb3\xa4\xb0\xd9\xb7\xd6\xd6\xae\xca\xae\xb6\xfe\xa1\xa3\xd6\xca\xc1\xbf\xd1\xe9\xca\xd5\xd2\xd1\xbe\xad\xcd\xea\xb3\xc9\xa3\xac\xbc\xbc\xca\xf5\xbd\xbb\xb5\xd7\xca\xe9\xd2\xd1\xcc\xe1\xbd\xbb\xc9\xf3\xbc\xc6\xb2\xbf\xc3\xc5\xa1\xa3\r", fonts: ansi, ..Default::default() };
++    std::fs::write(dir.join("unlabelled-gbk.doc"), word6_file(&d)).unwrap();
++    // The same, too short to guess from.
++    let d = Doc6 { text: b"\xd6\xd0\xce\xc4\r", fonts: ansi, ..Default::default() };
++    std::fs::write(dir.join("unlabelled-short.doc"), word6_file(&d)).unwrap();
++    // Cyrillic that its font labels.
++    let runs: &[(u32, u32, &[u8])] = &[(0, 6, &[0x5D, 0x01, 0x00]), (6, 7, &[])];
++    let d = Doc6 { text: b"\xcf\xf0\xe8\xe2\xe5\xf2\r", fonts: FONTS, runs, ..Default::default() };
++    std::fs::write(dir.join("labelled-cyrillic.doc"), word6_file(&d)).unwrap();
++}
++
+ #[test]
+ fn the_font_sprm_is_found_after_other_sprms() {
+     // As in real files: bold-like toggles, a size, a picture anchor's length-prefixed sprm.
+--- upstream/src/tests.rs
++++ xxun/src/tests.rs
+@@ -1339,9 +1339,16 @@
+     let doc = read(&struct_doc(&spec)).expect("opens");
+     let tbl = doc.body.iter().find_map(|b| b.as_table()).expect("table");
+     assert_eq!(tbl.rows.len(), 2);
+-    // Row 1: three cell marks merged to two cells, the first spanning two columns.
++    // Row 1: three cell marks merged to two cells.
+     assert_eq!(tbl.rows[0].cells.len(), 2);
+-    assert_eq!(tbl.rows[0].cells[0].span(), 2);
++    // LOCAL CHANGE (xxun S01): the grid is the union of both rows' edges — 0, 96, 144, 192
++    // and 288 pt — so the merged cell (0 to 192 pt) spans three of its columns, "c" one, and
++    // each cell of the second row (0-144, 144-288) two. It was 2, counted in the first
++    // row's own columns, which is not the grid the second row's cells are placed on.
++    assert_eq!(tbl.grid, vec![96.0, 48.0, 48.0, 96.0]);
++    assert_eq!(tbl.rows[0].cells[0].span(), 3);
++    assert_eq!(tbl.rows[0].cells[1].span(), 1);
++    assert_eq!(tbl.rows[1].cells.iter().map(|c| c.span()).collect::<Vec<_>>(), vec![2, 2]);
+     let r0 = tbl.rows[0].cells[0].blocks.iter().filter_map(|b| b.as_para()).map(|p| p.text.clone()).collect::<String>();
+     assert_eq!(r0, "ab");
+     // Row 2: shading, vertical-merge restart, exact height 20pt.
+@@ -1355,6 +1362,227 @@
+     assert_eq!(top.width, 0.5);
+ }
+ 
++// LOCAL CHANGE (xxun S04).
++/// The authors of a document's comments: strings one after another, each a length and that many
++/// UTF-16 units. A length that runs past the bytes ends the list; nothing is read beyond them.
++#[test]
++fn comment_authors_are_read_up_to_the_bytes_there_are() {
++    let xst = |text: &str| -> Vec<u8> {
++        let units: Vec<u16> = text.encode_utf16().collect();
++        let mut v = (units.len() as u16).to_le_bytes().to_vec();
++        v.extend(units.iter().flat_map(|u| u.to_le_bytes()));
++        v
++    };
++    let mut table = vec![0xEEu8; 3];
++    let authors: Vec<u8> = [xst("Ada"), xst("审计"), xst("")].concat();
++    table.extend_from_slice(&authors);
++    assert_eq!(crate::notes::xst_run(&table, 3, authors.len() as u32), ["Ada", "审计", ""]);
++    // one byte short of the second name: the first is read, the rest is not invented
++    assert_eq!(crate::notes::xst_run(&table, 3, authors.len() as u32 - 3), ["Ada"]);
++    assert!(crate::notes::xst_run(&table, 3, 0).is_empty());
++    assert!(crate::notes::xst_run(&table, 1 << 30, 16).is_empty(), "a range outside the stream");
++}
++
++// LOCAL CHANGE (xxun S08): the three tests below.
++
++/// A table in a cell. Its cells end with paragraph marks flagged `sprmPFInnerTableCell`, its
++/// row with one flagged `sprmPFInnerTtp`, all at `sprmPItap` 2. It is a table inside the cell,
++/// and the table around it stays a table (it used to be given up, both returned as paragraphs).
++#[test]
++fn a_table_in_a_cell_is_a_table_in_a_cell() {
++    let in_tbl = grpprl(&[(0x2416, &[0x01])]);
++    let two = 2i32.to_le_bytes();
++    let inner_cell = grpprl(&[(0x2416, &[0x01]), (0x6649, &two), (0x244B, &[0x01])]);
++    let inner_row: Vec<u8> = [grpprl(&[(0x2416, &[0x01]), (0x6649, &two), (0x244B, &[0x01]), (0x244C, &[0x01])]), t_def_table(&[0, 720, 1440])].concat();
++    let outer_row: Vec<u8> = [grpprl(&[(0x2416, &[0x01]), (0x2417, &[0x01])]), t_def_table(&[0, 2880, 5760])].concat();
++    // a | [ x | y ] b |   then a paragraph
++    let spec = table_spec(
++        "a\u{7}x\ry\r\rb\u{7}\u{7}tail\r",
++        vec![(0, 0, in_tbl.clone()), (2, 0, inner_cell.clone()), (4, 0, inner_cell), (6, 0, inner_row), (7, 0, in_tbl), (9, 0, outer_row), (10, 0, Vec::new())],
++        Vec::new(),
++    );
++    let doc = read(&struct_doc(&spec)).expect("opens");
++    let tables: Vec<_> = doc.body.iter().filter_map(|b| b.as_table()).collect();
++    assert_eq!(tables.len(), 1, "one table in the body");
++    let outer = tables[0];
++    assert_eq!(outer.rows.iter().map(|r| r.cells.len()).collect::<Vec<_>>(), vec![2]);
++    let text = |blocks: &craft_wordmodel::Blocks| blocks.iter().filter_map(|b| b.as_para()).map(|p| p.text.clone()).collect::<Vec<_>>();
++    assert_eq!(text(&outer.rows[0].cells[0].blocks), ["a"]);
++    let second = &outer.rows[0].cells[1].blocks;
++    let inner = second.iter().find_map(|b| b.as_table()).expect("a table in the second cell");
++    assert_eq!(inner.rows.len(), 1);
++    assert_eq!(inner.rows[0].cells.iter().map(|c| text(&c.blocks).concat()).collect::<Vec<_>>(), ["x", "y"]);
++    assert_eq!(inner.grid, vec![36.0, 36.0]);
++    assert_eq!(text(second), ["b"], "the cell's own text after the table");
++    assert_eq!(doc.body.last().and_then(|b| b.as_para()).map(|p| p.text.as_str()), Some("tail"));
++}
++
++/// A cell may open on a table, and hold a table two deep.
++#[test]
++fn tables_nest_to_the_depth_the_file_has() {
++    let level = |depth: i32, flags: &[(u16, &[u8])]| {
++        let mut prls: Vec<(u16, Vec<u8>)> = vec![(0x2416, vec![1]), (0x6649, depth.to_le_bytes().to_vec())];
++        prls.extend(flags.iter().map(|(op, operand)| (*op, operand.to_vec())));
++        let mut v = Vec::new();
++        for (op, operand) in prls {
++            v.extend_from_slice(&op.to_le_bytes());
++            v.extend_from_slice(&operand);
++        }
++        v
++    };
++    let def = t_def_table(&[0, 1440]);
++    let row = |depth: i32| [level(depth, &[(0x244B, &[1]), (0x244C, &[1])]), def.clone()].concat();
++    let outer_row: Vec<u8> = [grpprl(&[(0x2416, &[0x01]), (0x2417, &[0x01])]), def.clone()].concat();
++    // one outer cell that opens on a table whose one cell opens on a table holding "deep"
++    let spec = table_spec(
++        "deep\r\r\r\u{7}\u{7}",
++        vec![(0, 0, level(3, &[(0x244B, &[1])])), (5, 0, row(3)), (6, 0, level(2, &[(0x244B, &[1])])), (6, 0, row(2)), (7, 0, grpprl(&[(0x2416, &[0x01])])), (8, 0, outer_row)],
++        Vec::new(),
++    );
++    let doc = read(&struct_doc(&spec)).expect("opens");
++    let mut table = doc.body.iter().find_map(|b| b.as_table()).expect("a table");
++    let mut depth = 1;
++    while let Some(inner) = table.rows.first().and_then(|r| r.cells.first()).and_then(|c| c.blocks.iter().find_map(|b| b.as_table())) {
++        table = inner;
++        depth += 1;
++    }
++    assert!(depth >= 2, "a table inside the first cell");
++    let words: String = table.rows.iter().flat_map(|r| &r.cells).flat_map(|c| &c.blocks).filter_map(|b| b.as_para()).map(|p| p.text.clone()).collect();
++    assert_eq!(words, "deep", "the innermost cell holds the text");
++}
++
++/// A list a style names is the list of its paragraphs: `sprmPIlfo` and `sprmPIlvl` in the
++/// style's own properties, and through its base. A paragraph of that style that says list 0
++/// itself is out of it.
++#[test]
++fn a_style_puts_its_paragraphs_in_a_list() {
++    use craft_wordmodel::props::NumRef;
++    let listed = grpprl(&[(0x460B, &1u16.to_le_bytes()), (0x260A, &[1])]);
++    let spec = RichSpec {
++        text: "a\rb\r",
++        styles: vec![(1, 0x0FFF, "Normal", Vec::new(), Vec::new()), (1, 0, "Clause", listed, Vec::new()), (1, 1, "Sub Clause", Vec::new(), Vec::new())],
++        fonts: vec!["Arial"],
++        chpx_runs: vec![(0, Vec::new())],
++        papx_entries: vec![(0, 1, Vec::new()), (2, 1, grpprl(&[(0x460B, &0u16.to_le_bytes())]))],
++    };
++    let doc = read(&rich_doc_with(&spec, &RichExtra::default())).expect("opens");
++    let of = |name: &str| doc.styles.styles.iter().find(|s| s.name == name).and_then(|s| s.para.numbering);
++    assert_eq!(of("Normal"), None);
++    assert_eq!(of("Clause"), Some(NumRef { num: 1, level: 1 }));
++    assert_eq!(of("Sub Clause"), Some(NumRef { num: 1, level: 1 }), "through its base");
++    let own: Vec<Option<NumRef>> = doc.body.iter().filter_map(|b| b.as_para()).map(|p| p.props.numbering).collect();
++    assert_eq!(own, [None, Some(NumRef { num: 0, level: 0 })], "the first takes its style's list, the second says none");
++}
++
++// LOCAL CHANGE (xxun S01): the three tests below.
++
++/// A `sprmTDefTable` whose TC80s carry `flags` (one u16 a cell).
++fn t_def_table_flags(edges: &[i16], flags: &[u16]) -> Vec<u8> {
++    let itc = edges.len() as u8 - 1;
++    let mut body = vec![itc];
++    for e in edges {
++        body.extend_from_slice(&e.to_le_bytes());
++    }
++    for i in 0..itc as usize {
++        let mut tc = [0u8; 20];
++        tc[..2].copy_from_slice(&flags.get(i).copied().unwrap_or(0).to_le_bytes());
++        body.extend_from_slice(&tc);
++    }
++    let cb = (body.len() + 1) as u16;
++    let mut v = (0xD608u16).to_le_bytes().to_vec();
++    v.extend_from_slice(&cb.to_le_bytes());
++    v.extend_from_slice(&body);
++    v
++}
++
++fn table_spec(text: &'static str, papx_entries: Vec<(u32, u16, Vec<u8>)>, data_stream: Vec<u8>) -> StructSpec {
++    StructSpec {
++        text,
++        header_stories: vec![],
++        sections: vec![(text.chars().count() as u32, Vec::new())],
++        chpx_runs: vec![(0, Vec::new())],
++        papx_entries,
++        plf_lst: Vec::new(),
++        plf_lfo: Vec::new(),
++        note_stories: vec![],
++        endnote_stories: vec![],
++        extra_pairs: Vec::new(),
++        data_stream,
++    }
++}
++
++/// A row-end mark whose PAPX is too large for its formatting page keeps `sprmPHugePapx` and
++/// has its grpprl in the Data stream: the row still ends there, with its cells' edges.
++#[test]
++fn a_row_end_in_the_data_stream_ends_the_row() {
++    let row: Vec<u8> = [grpprl(&[(0x2416, &[0x01]), (0x2417, &[0x01])]), t_def_table(&[0, 2880, 5760])].concat();
++    // Data stream: four bytes of something else, then two PrcData (cbGrpprl i16 + grpprl).
++    let mut data = vec![0xAAu8; 4];
++    let mut at = Vec::new();
++    for _ in 0..2 {
++        at.push(data.len() as u32);
++        data.extend_from_slice(&(row.len() as i16).to_le_bytes());
++        data.extend_from_slice(&row);
++    }
++    let in_tbl = grpprl(&[(0x2416, &[0x01])]);
++    let huge = |fc: u32| grpprl(&[(0x6646, &fc.to_le_bytes())]);
++    let spec = table_spec(
++        "a\u{7}b\u{7}c\u{7}d\u{7}tail\r",
++        vec![(0, 0, in_tbl.clone()), (2, 0, huge(at[0])), (4, 0, in_tbl), (6, 0, huge(at[1])), (8, 0, Vec::new())],
++        data,
++    );
++    let doc = read(&struct_doc(&spec)).expect("opens");
++    let tbl = doc.body.iter().find_map(|b| b.as_table()).expect("table");
++    assert_eq!(tbl.rows.len(), 2, "one row per row-end mark, not one row of every cell");
++    assert_eq!(tbl.rows.iter().map(|r| r.cells.len()).collect::<Vec<_>>(), vec![2, 2]);
++    assert_eq!(tbl.grid, vec![144.0, 144.0]);
++    assert_eq!(doc.body.last().and_then(|b| b.as_para()).map(|p| p.text.as_str()), Some("tail"));
++}
++
++/// An offset outside the Data stream, or a length past its end, leaves the PAPX as it is.
++#[test]
++fn a_huge_papx_that_points_nowhere_is_not_followed() {
++    let in_tbl = grpprl(&[(0x2416, &[0x01])]);
++    let bad = grpprl(&[(0x2416, &[0x01]), (0x6646, &0x00FF_FFFFu32.to_le_bytes())]);
++    let long = grpprl(&[(0x2416, &[0x01]), (0x6646, &0u32.to_le_bytes())]);
++    let spec = table_spec("a\u{7}b\u{7}tail\r", vec![(0, 0, in_tbl), (2, 0, bad), (4, 0, long), (6, 0, Vec::new())], vec![0xFF, 0x7F, 0, 0]);
++    let doc = read(&struct_doc(&spec)).expect("opens");
++    let words: String = doc.body.iter().filter_map(|b| b.as_para()).map(|p| p.text.clone()).collect();
++    let cells: String = doc.body.iter().filter_map(|b| b.as_table()).flat_map(|t| &t.rows).flat_map(|r| &r.cells).flat_map(|c| &c.blocks).filter_map(|b| b.as_para()).map(|p| p.text.clone()).collect();
++    assert!(format!("{cells}{words}").contains("tail"), "no text is lost");
++}
++
++/// The merges Word 97-2003 writes in the cells' descriptors: a run merged across
++/// (`fFirstMerged`, `fMerged`) and a cell merged down (`fVertRestart`, `fVertMerge`).
++#[test]
++fn cell_descriptors_merge_cells() {
++    const FIRST: u16 = 0x0001;
++    const MERGED: u16 = 0x0002;
++    const VMERGE: u16 = 0x0020;
++    const VRESTART: u16 = 0x0040;
++    let ttp = || grpprl(&[(0x2416, &[0x01]), (0x2417, &[0x01])]);
++    let in_tbl = grpprl(&[(0x2416, &[0x01])]);
++    let edges = [0i16, 1440, 2880, 4320];
++    // Row 1: cells 0 and 1 merged across; cell 2 starts a merge down.
++    let row1: Vec<u8> = [ttp(), t_def_table_flags(&edges, &[FIRST, MERGED, VMERGE | VRESTART])].concat();
++    // Row 2: three cells; cell 2 goes on with the merge from above.
++    let row2: Vec<u8> = [ttp(), t_def_table_flags(&edges, &[0, 0, VMERGE])].concat();
++    let spec = table_spec(
++        "a\u{7}\u{7}c\u{7}d\u{7}e\u{7}\u{7}\r",
++        vec![(0, 0, in_tbl.clone()), (2, 0, in_tbl.clone()), (3, 0, row1), (5, 0, in_tbl.clone()), (7, 0, in_tbl), (9, 0, row2), (10, 0, Vec::new())],
++        Vec::new(),
++    );
++    let doc = read(&struct_doc(&spec)).expect("opens");
++    let tbl = doc.body.iter().find_map(|b| b.as_table()).expect("table");
++    use craft_wordmodel::props::VMerge;
++    assert_eq!(tbl.rows.len(), 2);
++    assert_eq!(tbl.rows[0].cells.iter().map(|c| c.span()).collect::<Vec<_>>(), vec![2, 1]);
++    assert_eq!(tbl.rows[0].cells[1].props.vmerge, VMerge::Restart);
++    assert_eq!(tbl.rows[1].cells.iter().map(|c| c.span()).collect::<Vec<_>>(), vec![1, 1, 1]);
++    assert_eq!(tbl.rows[1].cells[2].props.vmerge, VMerge::Continue);
++    assert_eq!(tbl.grid, vec![72.0, 72.0, 72.0]);
++}
++
+ /// Table borders read the BrcType byte as paragraph borders do; a nil Brc80 is no border.
+ #[test]
+ fn table_borders_read_border_types_as_paragraphs_do() {
+@@ -2262,6 +2490,88 @@
+     }
+ }
+ 
++// LOCAL CHANGE (xxun S03).
++/// A table of contents is one field whose result holds a paragraph per entry, each with a
++/// `PAGEREF` field for its page. The result keeps the entries apart and leaves the inner
++/// instructions out: "One\t3" then "Two\t11", not "One\t PAGEREF _T1 \h 3Two\t PAGEREF…",
++/// where the 3 of the first page and a "2." opening the next entry would read "32.".
++#[test]
++fn a_table_of_contents_keeps_its_entries_apart() {
++    let text = "\u{13}TOC \\o\u{14}One\t\u{13} PAGEREF _T1 \\h \u{14}3\u{15}\rTwo\t\u{13} PAGEREF _T2 \\h \u{14}11\u{15}\r\u{15}tail\r";
++    let spec = RichSpec {
++        text,
++        styles: vec![(1, 0x0FFF, "Normal", Vec::new(), Vec::new())],
++        fonts: vec!["Arial"],
++        chpx_runs: vec![(0, Vec::new())],
++        papx_entries: vec![(0, 0, Vec::new())],
++    };
++    let doc = read(&rich_doc_with(&spec, &RichExtra::default())).expect("opens");
++    let results: Vec<(String, String)> = doc
++        .body
++        .iter()
++        .filter_map(|b| b.as_para())
++        .flat_map(|p| p.objects.iter())
++        .filter_map(|o| match o {
++            craft_wordmodel::para::InlineObject::Field { instr, result, .. } => Some((instr.clone(), result.clone())),
++            _ => None,
++        })
++        .collect();
++    assert_eq!(results, [("TOC \\o".to_string(), "One\t3\nTwo\t11\n".to_string())]);
++}
++
++/// A field that is no list keeps its result on one line, and a field nested in any result
++/// shows its own result, not its instruction.
++#[test]
++fn a_nested_field_shows_its_result_not_its_instruction() {
++    let text = "\u{13}IF 1 = 1\u{14}yes \u{13} PAGE \u{14}7\u{15} and \u{13} SEQ x \u{15}more\u{15}\r";
++    let spec = RichSpec {
++        text,
++        styles: vec![(1, 0x0FFF, "Normal", Vec::new(), Vec::new())],
++        fonts: vec!["Arial"],
++        chpx_runs: vec![(0, Vec::new())],
++        papx_entries: vec![(0, 0, Vec::new())],
++    };
++    let doc = read(&rich_doc_with(&spec, &RichExtra::default())).expect("opens");
++    let result = para0(&doc).objects.iter().find_map(|o| match o {
++        craft_wordmodel::para::InlineObject::Field { result, .. } => Some(result.clone()),
++        _ => None,
++    });
++    assert_eq!(result.as_deref(), Some("yes 7 and more"));
++}
++
++// LOCAL CHANGE (xxun S03).
++/// `sprmPFContextualSpacing` on a paragraph, and off again.
++#[test]
++fn contextual_spacing_is_read() {
++    let spec = RichSpec {
++        text: "a\rb\rc\r",
++        styles: vec![(1, 0x0FFF, "Normal", Vec::new(), Vec::new())],
++        fonts: vec!["Arial"],
++        chpx_runs: vec![(0, Vec::new())],
++        papx_entries: vec![(0, 0, grpprl(&[(0x246D, &[1])])), (2, 0, grpprl(&[(0x246D, &[0])])), (4, 0, Vec::new())],
++    };
++    let doc = read(&rich_doc_with(&spec, &RichExtra::default())).expect("opens");
++    let said: Vec<Option<bool>> = doc.body.iter().filter_map(|b| b.as_para()).map(|p| p.props.contextual_spacing).collect();
++    assert_eq!(said, [Some(true), Some(false), None]);
++}
++
++// LOCAL CHANGE (xxun S01).
++/// `sprmCIss` raises or lowers a run: 1 is superscript, 2 subscript, 0 back on the line.
++#[test]
++fn iss_raises_and_lowers_a_run() {
++    use craft_wordmodel::props::VertAlign;
++    let spec = RichSpec {
++        text: "abc\r",
++        styles: vec![(1, 0x0FFF, "Normal", Vec::new(), Vec::new())],
++        fonts: vec!["Arial"],
++        chpx_runs: vec![(0, grpprl(&[(0x2A48, &[1])])), (1, grpprl(&[(0x2A48, &[2])])), (2, grpprl(&[(0x2A48, &[0])]))],
++        papx_entries: vec![(0, 0, Vec::new())],
++    };
++    let doc = read(&rich_doc_with(&spec, &RichExtra::default())).expect("opens");
++    let raised: Vec<Option<VertAlign>> = para0(&doc).runs.iter().map(|r| r.props.vert_align).collect();
++    assert_eq!(raised, [Some(VertAlign::Superscript), Some(VertAlign::Subscript), Some(VertAlign::Baseline)]);
++}
++
+ /// PChgTabsPapxOperand bytes: cb, removed stops, added stops with their TBDs.
+ fn tabs_papx(del: &[i16], add: &[(i16, u8)]) -> Vec<u8> {
+     let mut v = vec![0u8, del.len() as u8];
+@@ -2827,6 +3137,7 @@
+         instr: format!("HYPERLINK \"http://{target}\""),
+         sep: Some(result),
+         anchor: craft_wordmodel::props::CharProps::default(),
++        nested_code: 0,
+     };
+     let work = super::Work::new(u64::MAX);
+     super::finish_field(&mut super::ParaBuild::default(), f, &work);
+@@ -2846,6 +3157,7 @@
+         instr: format!("HYPERLINK \"{}\"", "u".repeat(100)),
+         sep: Some(result),
+         anchor: craft_wordmodel::props::CharProps::default(),
++        nested_code: 0,
+     };
+     let mut pb = super::ParaBuild::default();
+     let budget = super::Work::new(10_000);
+@@ -2982,7 +3294,7 @@
+     {
+         result.push(c, p);
+     }
+-    let f = super::FieldBuild { depth: 1, instr: "HYPERLINK \"http://x\"".into(), sep: Some(result), anchor: CharProps::default() };
++    let f = super::FieldBuild { depth: 1, instr: "HYPERLINK \"http://x\"".into(), sep: Some(result), anchor: CharProps::default(), nested_code: 0 };
+     let mut pb = super::ParaBuild::default();
+     super::finish_field(&mut pb, f, &super::Work::new(u64::MAX));
+     assert_eq!(pb.text, "a\u{e9}\u{20ac}bc");
+--- upstream/src/word6.rs
++++ xxun/src/word6.rs
+@@ -258,13 +258,50 @@
+         // Not a code page: bytes above ASCII read as U+FFFD.
+         _ => 0,
+     };
+-    let code_pages = if windows { code_page_runs(&chp_runs, &pap_runs, &facts, &fonts, default_code_page) } else { Vec::new() };
+-    // shortcut: East Asian (lead and trail byte) text is refused, as all Word 6.0/95 files were
+-    // before; read it a character at a time when the piece walk can decode byte pairs.
+-    let east_asian = || DocbinError::NotWord("Word 6.0/95 text in an East Asian code page is not read yet".into());
+-    if craft_codepage::is_multibyte_code_page(default_code_page) || code_pages.iter().any(|r| craft_codepage::is_multibyte_code_page(r.code_page)) {
+-        return Err(east_asian());
++    let mut code_pages = if windows { code_page_runs(&chp_runs, &pap_runs, &facts, &fonts, default_code_page) } else { Vec::new() };
++    // LOCAL CHANGE (xxun S33): what the unlabelled text is. The bytes of the text range that no
++    // font or language labels are looked at together: the caller's hint if there is one, else a
++    // guess when there are enough bytes above ASCII to guess from, else Windows-1252.
++    let mut default_code_page = default_code_page;
++    DECISION.with(|d| d.set(None));
++    if windows && !fib.wide && (default_code_page == UNLABELLED || code_pages.iter().any(|r| r.code_page == UNLABELLED)) {
++        let page_at = |fc: u32| {
++            let i = code_pages.partition_point(|r| r.lo <= fc);
++            i.checked_sub(1).and_then(|i| code_pages.get(i)).filter(|r| fc < r.hi).map_or(default_code_page, |r| r.code_page)
++        };
++        let (lo, hi) = (fib.fc_min.min(fib.fc_mac), fib.fc_mac.min(u32::try_from(word.len()).unwrap_or(u32::MAX)));
++        let unlabelled: Vec<u8> = (lo..hi).filter(|fc| page_at(*fc) == UNLABELLED).filter_map(|fc| word.get(fc as usize).copied()).collect();
++        let above_ascii = unlabelled.iter().filter(|b| !b.is_ascii()).count();
++        let decided = match HINT.with(std::cell::Cell::get) {
++            Some(code_page) => Some((code_page, CodePageSource::Hint)),
++            None if above_ascii >= ENOUGH_TO_GUESS => guessed_code_page(&unlabelled).map(|code_page| (code_page, CodePageSource::Guessed)),
++            None => None,
++        };
++        let code_page = decided.map_or(1252, |(code_page, _)| code_page);
++        if above_ascii > 0
++            && let Some((code_page, source)) = decided
++            && !(source == CodePageSource::Guessed && code_page == 1252)
++        {
++            DECISION.with(|d| d.set(Some(CodePageDecision { code_page, source, bytes: above_ascii })));
++        }
++        if default_code_page == UNLABELLED {
++            default_code_page = code_page;
++        }
++        for run in &mut code_pages {
++            if run.code_page == UNLABELLED {
++                run.code_page = code_page;
++            }
++        }
++    }
++    // (text stored as UTF-16, or of another character set, has no 8-bit bytes to decide for)
++    if default_code_page == UNLABELLED {
++        default_code_page = 1252;
++    }
++    for run in code_pages.iter_mut().filter(|run| run.code_page == UNLABELLED) {
++        run.code_page = 1252;
+     }
++    // LOCAL CHANGE (xxun S32): East Asian (lead and trail byte) text was refused here; the
++    // piece walk now reads byte pairs (`piece::multibyte_char`).
+     let multibyte_piece = std::cell::Cell::new(false);
+     let text = Word6Text { wide: fib.wide, default_code_page, code_pages };
+     let pieces = if fib.complex {
+@@ -285,9 +322,6 @@
+         // character sprms to the piece's text and their paragraph sprms to the paragraph whose mark
+         // the piece holds.
+         let table = PieceTable::parse_word6(word, fc, lcb, text, piece_code_page, translate_prc)?;
+-        if multibyte_piece.get() {
+-            return Err(east_asian());
+-        }
+         table
+     } else {
+         // Word reads no more characters than the text's byte range (fcMin..fcMac) holds, one byte
+@@ -764,7 +798,78 @@
+ /// page; else the run's language, else the style's; else Windows-1252.
+ fn text_code_page(fonts: &[Font], facts: &[StyleFacts], istd: u16, run_font: Option<u16>, run_lid: Option<u16>) -> u16 {
+     let (style_font, style_lid) = StyleFacts::resolve(facts, istd);
+-    run_font.or(style_font).and_then(|f| font_code_page(fonts, f)).or_else(|| run_lid.or(style_lid).map(lid_code_page)).unwrap_or(1252)
++    // LOCAL CHANGE (xxun S33): text nothing labels is marked, not called Windows-1252 here:
++    // `content` decides what it is once it has seen all of it.
++    run_font.or(style_font).and_then(|f| font_code_page(fonts, f)).or_else(|| run_lid.or(style_lid).map(lid_code_page)).unwrap_or(UNLABELLED)
++}
++
++/// LOCAL CHANGE (xxun S33). In place of a code page: 8-bit text whose font has no charset of its
++/// own and whose run and style name no language. Its bytes meant whatever the author's Windows
++/// was set to, which the file does not say.
++const UNLABELLED: u16 = 0xFFFE;
++
++/// Where the code page of a file's unlabelled 8-bit text came from.
++#[derive(Clone, Copy, Debug, PartialEq, Eq)]
++pub enum CodePageSource {
++    /// The caller said ([`set_code_page_hint`]).
++    Hint,
++    /// Guessed from the bytes.
++    Guessed,
++}
++
++/// What was decided for a file's unlabelled 8-bit text, when it had any above ASCII.
++#[derive(Clone, Copy, Debug, PartialEq, Eq)]
++pub struct CodePageDecision {
++    pub code_page: u16,
++    pub source: CodePageSource,
++    /// How many bytes above ASCII it was decided for.
++    pub bytes: usize,
++}
++
++thread_local! {
++    static HINT: std::cell::Cell<Option<u16>> = const { std::cell::Cell::new(None) };
++    static DECISION: std::cell::Cell<Option<CodePageDecision>> = const { std::cell::Cell::new(None) };
++}
++
++/// The code page to read unlabelled 8-bit text in, for the files this thread reads from now on
++/// (`None`: guess, and Windows-1252 when there is too little to guess from). It never replaces
++/// what a file says of its own text.
++pub fn set_code_page_hint(code_page: Option<u16>) {
++    HINT.with(|hint| hint.set(code_page.filter(|cp| craft_codepage::is_text_code_page(*cp))));
++}
++
++/// What the last file this thread read had decided for its unlabelled text, once: `None` when it
++/// had none above ASCII, or too little to guess from and no hint (then Windows-1252, silently, as
++/// before).
++pub fn take_code_page_decision() -> Option<CodePageDecision> {
++    DECISION.with(std::cell::Cell::take)
++}
++
++/// Fewer bytes above ASCII than this are not guessed from: a name with one accent says nothing.
++const ENOUGH_TO_GUESS: usize = 12;
++
++/// The code page `bytes` (8-bit text, ASCII among it) is most likely in, when a detector's
++/// answer is a Windows ANSI code page xxun decodes; else `None`.
++fn guessed_code_page(bytes: &[u8]) -> Option<u16> {
++    let mut detector = chardetng::EncodingDetector::new();
++    detector.feed(bytes, true);
++    Some(match detector.guess(None, true).name() {
++        "Shift_JIS" => 932,
++        "GBK" | "gb18030" => 936,
++        "EUC-KR" => 949,
++        "Big5" => 950,
++        "windows-1250" => 1250,
++        "windows-1251" => 1251,
++        "windows-1252" => 1252,
++        "windows-1253" => 1253,
++        "windows-1254" => 1254,
++        "windows-1255" => 1255,
++        "windows-1256" => 1256,
++        "windows-1257" => 1257,
++        "windows-1258" => 1258,
++        "windows-874" => 874,
++        _ => return None,
++    })
+ }
+ 
+ /// The language a grpprl names (sprm 0x61), if any: the last one.

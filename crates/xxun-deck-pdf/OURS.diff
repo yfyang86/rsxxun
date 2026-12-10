@@ -1,0 +1,122 @@
+--- upstream/src/lib.rs
++++ xxun/src/lib.rs
+@@ -583,13 +583,39 @@
+                 pt.body.paragraphs.get(run.para).map(|p| p.runs.iter().flat_map(|r| r.content().chars()).collect()).unwrap_or_default()
+             });
+             let (a, b) = (run.chars.0.min(chars.len()), run.chars.1.min(chars.len()));
+-            let text: String = chars.get(a..b.max(a)).unwrap_or_default().iter().collect();
++            let mut text: String = chars.get(a..b.max(a)).unwrap_or_default().iter().collect();
++            // LOCAL CHANGE (xxun S39). A list mark is a run of glyphs with no characters of the
++            // paragraph behind it, and was skipped here: the picture showed "• First", the text
++            // under it said "First". Its characters are read back from the face that draws it,
++            // one glyph a character, and a space follows so that the mark and the text stay two
++            // words. PowerPoint's own PDF carries the marks in its text.
++            let mark = run.cells.is_empty() && a == b;
++            let mut ranges: Vec<std::ops::Range<usize>> = Vec::new();
++            if mark {
++                let mut starts = Vec::new();
++                for g in &run.glyphs {
++                    let Some(c) = glyph_char(&run.face, g.0) else {
++                        starts.clear();
++                        text.clear();
++                        break;
++                    };
++                    starts.push(text.len());
++                    text.push(c);
++                }
++                if !text.is_empty() {
++                    text.push(' ');
++                    let end = text.len();
++                    ranges = starts.iter().enumerate().map(|(i, s)| *s..starts.get(i + 1).copied().unwrap_or(end)).collect();
++                }
++            }
+             if text.trim().is_empty() {
+                 continue;
+             }
+             let font = self.font(&run.face)?;
+             let n = run.glyphs.len();
+-            let ranges = glyph_text_ranges(&text, run.chars, &run.cells, n);
++            if !mark {
++                ranges = glyph_text_ranges(&text, run.chars, &run.cells, n);
++            }
+             let (x0, y0) = (run.glyphs[0].1, run.glyphs[0].2);
+             let kg: Vec<KrillaGlyph> = run
+                 .glyphs
+@@ -747,6 +773,31 @@
+     }
+ }
+ 
++/// LOCAL CHANGE (xxun S39). The character a face draws with a glyph: the one a reader of the text
++/// would expect (a letter, a digit, a bullet) before a private-use or compatibility duplicate.
++fn glyph_char(face: &deckcraft_fonts::FontFace, glyph: u32) -> Option<char> {
++    thread_local! {
++        static BY_FACE: std::cell::RefCell<HashMap<u32, HashMap<u32, char>>> = std::cell::RefCell::new(HashMap::new());
++    }
++    BY_FACE.with(|cache| {
++        let mut cache = cache.borrow_mut();
++        let map = cache.entry(face.id()).or_insert_with(|| {
++            let private = |c: char| matches!(c as u32, 0xE000..=0xF8FF | 0xF0000..);
++            let mut map: HashMap<u32, char> = HashMap::new();
++            for (c, g) in face.chars() {
++                match map.get(&g) {
++                    Some(have) if (private(*have), *have) <= (private(c), c) => {}
++                    _ => {
++                        map.insert(g, c);
++                    }
++                }
++            }
++            map
++        });
++        map.get(&glyph).copied()
++    })
++}
++
+ /// Byte range in `text` (the run's characters `chars`) of each of `n` glyphs, for the ToUnicode map.
+ /// `cells` holds each glyph's shaping-cluster head (paragraph character index); a cluster runs to the
+ /// next head in the run, so a ligature maps to all its characters and every glyph of a cluster shares
+--- upstream/src/tests.rs
++++ xxun/src/tests.rs
+@@ -742,3 +742,43 @@
+     let bytes = export(&p, &opts(PageLayout::Notes)).expect("export");
+     assert!(bytes.starts_with(b"%PDF-"));
+ }
++
++/// LOCAL CHANGE (xxun S39). The mark of a list paragraph — a bullet, a number — is in the text
++/// under the slide, once for each paragraph that has one and before that paragraph's text; a
++/// paragraph without a mark gets none.
++#[cfg_attr(not(target_arch = "wasm32"), test)]
++fn list_marks_are_in_the_page_text_layer() {
++    use deckcraft_model::text::{Bullet, Paragraph, Run};
++    let para = |text: &str, bullet: Bullet| {
++        let mut run = Run::new(text);
++        run.props.font = Some("Ubuntu".into());
++        run.props.size = Some(20.0);
++        let mut p = Paragraph { runs: vec![run], ..Default::default() };
++        p.props.bullet = Some(bullet);
++        p.props.margin_left = Some(30.0);
++        p.props.indent = Some(-30.0);
++        p
++    };
++    let number = || Bullet::AutoNum { scheme: "arabicPeriod".into(), start_at: 1 };
++    let body = TextBody {
++        paragraphs: vec![
++            para("Apples", Bullet::Char { char: "•".into() }),
++            para("Open", number()),
++            para("Close", number()),
++            para("Plain", Bullet::None),
++        ],
++        ..Default::default()
++    };
++    let mut p = deck_with_body(1, body);
++    if let Some(shape) = Arc::make_mut(&mut p.slides[0]).shapes.first_mut() {
++        shape.xfrm = Some(deckcraft_model::Xfrm::new(20.0, 20.0, 600.0, 300.0));
++    }
++    let bytes = export(&p, &opts(PageLayout::Slides)).unwrap();
++    let text = page_text(&bytes, 0);
++    let squeezed: String = text.split_whitespace().collect::<Vec<_>>().join(" ");
++    for want in ["• Apples", "1. Open", "2. Close", "Plain"] {
++        assert!(squeezed.contains(want), "{want:?} not in {squeezed:?}");
++    }
++    assert_eq!(squeezed.matches('•').count(), 1, "{squeezed:?}");
++    assert!(!squeezed.contains("3."), "a mark on the plain paragraph: {squeezed:?}");
++}
