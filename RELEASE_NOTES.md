@@ -3,6 +3,68 @@
 What each version of xxun means for someone who uses it. Every change,
 with what was measured, is in [CHANGELOG.md](CHANGELOG.md).
 
+## 0.7.0 — 2026-12-22
+
+xxun installs from crates.io again, a file is read by what it is rather
+than by its name, and WPS Office and OpenDocument files convert
+(experimental). 0.5.0 and 0.6.0 were not uploaded to crates.io: someone
+coming from 0.4.0 gets this section and the two below it.
+
+### What is new
+
+**`cargo install --locked xxun` works.** xxun's engines are git
+repositories, which crates.io does not take. A release republishes them,
+and xxun's own crates, under `xxun-…` names at xxun's version — 81 crates
+in all, each with its licence and a note of where it comes from. The
+program built from them is the one built from this repository: every
+output of the test set was compared.
+
+**A file is read by what its bytes are.** A `.doc` that is really a
+`.docx`, an RTF saved as `.doc`, a deck under a workbook's name: each is
+read as what it is, on every target. One that already is what the target
+makes is copied as it is. A macro-enabled package or a template under a
+legacy name is skipped, with what it is.
+
+**WPS Office files (experimental).** `.wps`, `.et` and `.dps` are the
+Office 97-2003 files they are: `xxun docx a.wps`, `xxun xlsx a.et`,
+`xxun pptx a.dps`, and `pdf` and `md` for each. A folder is searched for
+them too; a file of another program under one of these names is skipped.
+
+**OpenDocument (experimental).** An `.odt` is a document (`docx`, `pdf`,
+`md`). An `.ods` is a workbook, read for its data: values, types and
+merged cells, without fonts, fills, borders, pictures or charts. An
+`.odp` is a deck: `pptx` and `pdf` read its slides at the content level —
+text, pictures, shapes, tables and notes, without master pages,
+animations or transitions — and `md --ir-mode` gives a section per slide.
+Each note says what was left out.
+
+**A formula with no stored result is calculated.** A workbook written by
+a program often holds formulas and no results; the printed page and the
+IR's Markdown showed blank cells. They now show the result, within 20
+seconds a workbook; what could not be calculated is counted in the note.
+
+**A long text in a sheet's last column is printed to the paper's edge**,
+as Excel prints it, where it was cut at the column.
+
+### What changes for you
+
+- A folder run picks up `.wps`, `.et`, `.dps`, `.odt`, `.ods` and `.odp`
+  files it used to pass over.
+- A file under a wrong extension that used to fail, or to be skipped, may
+  now convert or be copied; its note says so.
+- The IR's value of a formula cell with no stored result is the
+  calculated one, where it was empty.
+- Two inputs with the same name converted in child processes both keep
+  their output; one was lost.
+
+### Known limits
+
+- The WPS Office and OpenDocument routes are new and marked experimental.
+  A presentation whose XML is nested deeper than 256 elements is refused.
+- An `.ods` formula with an empty text as its result, or none stored, is
+  a blank cell: the file does not tell the two apart.
+- Windows is not yet tested by a runner of its own.
+
 ## 0.6.0 — 2026-12-07
 
 The engines that keep the page are the default, RTF and SVG are read,

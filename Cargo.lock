@@ -6453,7 +6453,7 @@ checksum = "9440ea3e5aeabb0ac63af70daf835274065238cdd0cec83418f417eae38bacee"
 
 [[package]]
 name = "xxun"
-version = "0.6.0"
+version = "0.7.0"
 dependencies = [
  "anydoc",
  "anyhow",

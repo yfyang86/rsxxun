@@ -1,6 +1,6 @@
 [package]
 name = "xxun"
-version = "0.6.0"
+version = "0.7.0"
 edition = "2024"
 description = "Batch document conversion: doc/rtf->docx, xls->xlsx, ppt->pptx, doc/docx/rtf/xls/ppt/pptx/svg->pdf, ->markdown(+media). Pure Rust, bounded memory, no LibreOffice/Java/OCR. Named for 许逊 (Xu Xun), the Daoist patriarch remembered for 点石成金."
 license = "Apache-2.0"

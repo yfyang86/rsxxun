@@ -8,6 +8,11 @@ change is here.
 
 ## [Unreleased]
 
+## [0.7.0] — 2026-12-22
+
+The first version released to crates.io since 0.4.0: 0.5.0 and 0.6.0 were
+cut in the repository and not uploaded.
+
 ### Fixed
 - **A long text in the last column of a sheet was cut at the column's
   edge.** Excel lets a text that is not wrapped run over the empty cells
@@ -722,6 +727,7 @@ CLI skeleton, discovery/naming, chunked scheduler, all three pipelines,
 GFM renderer with media extraction, Typst world + renderers, fixture-based
 test suite, first real-corpus benchmarks.
 
+[0.7.0]: https://github.com/yfyang86/rsxxun/releases/tag/v0.7.0
 [0.6.0]: https://github.com/yfyang86/xxun/releases/tag/v0.6.0
 [0.5.0]: https://github.com/yfyang86/xxun/releases/tag/v0.5.0
 [0.4.0]: https://github.com/yfyang86/xxun/releases/tag/v0.4.0

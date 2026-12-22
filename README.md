@@ -16,7 +16,7 @@ names its own way (`.wps`, `.et`, `.dps`) and OpenDocument ones (`.odt`,
 Named after 许逊 (Xu Xun, 239–374) — the Daoist patriarch 许旌阳, one of the Four Great Celestial Masters (道教四大天师之一), remembered for the legend of 点石成金; "un" for
 unstructured data.
 
-Current version: **0.6.0** — [release notes](RELEASE_NOTES.md), and every
+Current version: **0.7.0** — [release notes](RELEASE_NOTES.md), and every
 change in the [changelog](CHANGELOG.md).
 
 > The full development environment (benchmark pipeline, verification
@@ -132,7 +132,7 @@ documents).
 cargo install --locked xxun
 ```
 
-(From 0.6.0 on, once that release is published; crates.io has 0.4.0
+(From 0.7.0 on, once that release is published; crates.io has 0.4.0
 today. `--locked` builds with the versions xxun was tested with.)
 
 crates.io takes a crate only when everything it depends on is on
