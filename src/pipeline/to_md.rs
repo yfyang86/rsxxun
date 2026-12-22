@@ -25,9 +25,10 @@ pub fn to_markdown_with_media(
     input: &Path,
     out: &Path,
     media_root: &Path,
+    format: &str,
 ) -> anyhow::Result<usize> {
     let bytes = std::fs::read(input).with_context(|| format!("reading {}", input.display()))?;
-    let doc = super::to_docx::parse_model(input, &bytes)?;
+    let doc = super::to_docx::parse_model(input, &bytes, format)?;
 
     let used = crate::render::gfm::collect_assets(&doc);
     let subdir = naming::media_subdir(
@@ -77,6 +78,9 @@ pub struct IrReport {
     pub workbook: Option<(ir::sheets::WorkbookStats, Box<crate::tasks::Report>)>,
     /// A deck: how many slides.
     pub slides: usize,
+    /// Formula cells that had no stored result and were calculated before
+    /// the IR was made (`pipeline::formula_results`).
+    pub calculated: usize,
 }
 
 impl IrReport {
@@ -101,6 +105,9 @@ impl std::fmt::Display for IrReport {
             write!(f, "{} blocks", self.blocks)?;
         }
         write!(f, ", {} media", self.media)?;
+        if self.calculated > 0 {
+            write!(f, ", {} formula result(s) calculated: the file stores none", self.calculated)?;
+        }
         if self.losses > 0 {
             write!(f, ", {} feature(s) not carried", self.losses)?;
         }
@@ -124,19 +131,19 @@ pub fn to_markdown_via_ir(
     out: &Path,
     media_root: &Path,
     cfg: &RunConfig,
+    format: &str,
 ) -> anyhow::Result<IrReport> {
     use crate::ir;
 
     let bytes = std::fs::read(input).with_context(|| format!("reading {}", input.display()))?;
-    let format = crate::discover::ext_of(input).unwrap_or_default();
     // A workbook is not held whole: it has its own writer.
     if is_workbook(&format) {
-        return to_workbook_via_ir(input, &bytes, out, media_root, cfg, &format);
+        return to_workbook_via_ir(input, &bytes, out, media_root, cfg, format);
     }
     let target = Target { input, bytes: &bytes, out, media_root, cfg };
     let source = |engine: &'static str| ir::Source {
         name: input.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default(),
-        format: format.clone(),
+        format: format.to_string(),
         engine: engine.into(),
         mode: "ir".into(),
     };
@@ -180,7 +187,7 @@ pub fn to_markdown_via_ir(
                 }
             }
         }
-        Ok((ir::from_anydoc::from_anydoc(super::to_docx::parse_model(input, &bytes)?, source("anydoc")), "anydoc"))
+        Ok((ir::from_anydoc::from_anydoc(super::to_docx::parse_model(input, &bytes, format)?, source("anydoc")), "anydoc"))
     })();
     let (converted, engine) = read.map_err(|error: anyhow::Error| match &refused {
         // When anydoc cannot read it either, the first reader's reason is not lost.
@@ -261,7 +268,7 @@ fn write_converted(at: &Target, converted: ir::Converted, engine: &'static str, 
         &links,
         &crate::render::markdown::MarkdownOptions { comments: cfg.comments },
     );
-    let report = IrReport { engine, blocks: count_blocks(&converted.bundle), media: writes.len(), losses: converted.bundle.ir.losses.len(), workbook: None, slides };
+    let report = IrReport { engine, blocks: count_blocks(&converted.bundle), media: writes.len(), losses: converted.bundle.ir.losses.len(), workbook: None, slides, calculated: 0 };
     let json = out.with_extension("json");
     let json_part = staged(&json);
     // Staged: a file whose Markdown was not written has no IR beside it.
@@ -332,11 +339,18 @@ fn to_workbook_via_ir(input: &Path, bytes: &[u8], out: &Path, media_root: &Path,
     // and the model's memory from before it was read.
     let begun = std::time::Instant::now();
     let before = crate::tasks::resident_memory();
-    let (workbook, read) = read_workbook(bytes).with_context(|| format!("reading {}", input.display()))?;
+    let (mut workbook, read) = read_workbook(bytes).with_context(|| format!("reading {}", input.display()))?;
     let name = input.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+    // The results of the formulas the file stores none for: the IR shows
+    // a cell's value, and a blank is not what the application shows.
+    let calculated = super::formula_results::calculate(&mut workbook);
+    let mut warnings = read.warnings.clone();
+    if calculated.not_calculated > 0 {
+        warnings.push(format!("{} formula(s) with no stored result could not be calculated (an array, a circle, or past what the calculator is given)", calculated.not_calculated));
+    }
     let mut media = ir::MediaTable::default();
     // The first pass: what each sheet holds, before a row is written.
-    let mut source = ir::from_gridcraft::from_gridcraft(&workbook, &read.warnings, format == "xls", &mut media);
+    let mut source = ir::from_gridcraft::from_gridcraft(&workbook, &warnings, format == "xls", &mut media);
     let rows = rows_of_work(&source);
     let sheets = source.sheets().len();
     // The source keeps the sheets; the rest of what was read can go.
@@ -392,7 +406,7 @@ fn to_workbook_via_ir(input: &Path, bytes: &[u8], out: &Path, media_root: &Path,
     std::fs::rename(&json_part, &json).with_context(|| format!("renaming to {}", json.display()))?;
     write_media(&writes)?;
     std::fs::rename(&md_part, out).with_context(|| format!("renaming to {}", out.display()))?;
-    Ok(IrReport { engine: "gridcraft", blocks: stats.cells as usize, media: writes.len(), losses: source.losses().len(), workbook: Some((stats, Box::new(stream))), slides: 0 })
+    Ok(IrReport { engine: "gridcraft", blocks: stats.cells as usize, media: writes.len(), losses: source.losses().len(), workbook: Some((stats, Box::new(stream))), slides: 0, calculated: calculated.results })
 }
 
 fn write_media(writes: &[(PathBuf, Vec<u8>)]) -> anyhow::Result<()> {

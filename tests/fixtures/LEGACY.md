@@ -108,3 +108,19 @@ size, per character): where `accurate/metrics.rs` has Cambria's from.
 Chinese words, every run in Times New Roman for both scripts, saved by
 LibreOffice. Synthetic: the smallest file that shows what `case02` and
 `case03` of the real corpus showed (Sprints/S26).
+
+`xls-overflow/overflow.xlsx` is made with openpyxl for Sprints/S48: five
+sheets, each one column wide — a long English text alone, a long Chinese
+text alone, a text with a cell to its right, a text with room inside the
+used range (`Label`, the text, an empty cell, `end`), and a sheet that
+prints its gridlines. The text is article 1 of the Universal Declaration
+of Human Rights. No wrap, no heights: the smallest file that shows where
+a text past the sheet's last column is cut.
+
+`xls-formulas/no-cached-value.xlsx` is written by hand for Sprints/S48
+(no generator: the parts are four short XML files): thirteen formulas
+with no stored result — a sum with a number format, the four error values
+a formula can give, a chain listed total first, two references to other
+sheets, two formulas with a text result — and a sheet with two stored
+results that differ from what the formulas give. A workbook written by a
+program looks like this; Excel stores each result beside its formula.

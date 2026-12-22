@@ -72,14 +72,33 @@ fn read_xls_whole(bytes: &[u8]) -> Result<(gridcraft_model::Workbook, crate::pip
     Ok((book, objects, warnings))
 }
 
-/// Convert one legacy `.xls` into `out` (.xlsx) through gridcraft.
+/// Convert one legacy `.xls` — or an OpenDocument spreadsheet, by what its
+/// bytes are — into `out` (.xlsx) through gridcraft.
 pub fn xls_to_xlsx(input: &Path, out: &Path) -> anyhow::Result<XlsxReport> {
     let bytes = std::fs::read(input).with_context(|| format!("reading {}", input.display()))?;
+    if matches!(gridcraft_xlsx::sniff(&bytes), gridcraft_xlsx::Format::Ods) {
+        return ods_to_xlsx(input, &bytes, out);
+    }
     let (book, objects, warnings) = read_xls_whole(&bytes).with_context(|| format!("reading {}", input.display()))?;
     let xlsx = gridcraft_xlsx::write_xlsx(&book).with_context(|| format!("writing {}", out.display()))?;
     super::super::write_out(out, &xlsx)?;
     Ok(XlsxReport { sheets: book.sheets.len(), objects, warnings })
 }
+
+/// An OpenDocument spreadsheet into `out` (.xlsx), through the engine's
+/// data-only reader: its sheets, typed values and merged cells are read; a
+/// formula is written as the result the file stores (Sprints/S49).
+fn ods_to_xlsx(input: &Path, bytes: &[u8], out: &Path) -> anyhow::Result<XlsxReport> {
+    let (book, read) = crate::pipeline::to_md::read_workbook(bytes).with_context(|| format!("reading {}", input.display()))?;
+    let xlsx = gridcraft_xlsx::write_xlsx(&book).with_context(|| format!("writing {}", out.display()))?;
+    super::super::write_out(out, &xlsx)?;
+    let mut warnings = vec![ODS_NOT_CARRIED.to_string()];
+    warnings.extend(read.warnings);
+    Ok(XlsxReport { sheets: book.sheets.len(), objects: Default::default(), warnings })
+}
+
+/// What the engine leaves out of an OpenDocument spreadsheet.
+const ODS_NOT_CARRIED: &str = "An OpenDocument spreadsheet is read for its data: fonts, fills, borders, pictures and charts are left out, a number format is kept only for a date, a time, a percentage or a currency, and a formula is written as the result the file stores";
 
 /// What a workbook → PDF conversion did.
 #[derive(Debug, Clone, Default)]
@@ -110,6 +129,14 @@ pub struct WorkbookPdfReport {
     /// Excel's tallest; cells showing the start of a text taller than they
     /// are (`accurate::rows`).
     pub rows: super::rows::RowsFitted,
+    /// Pages widened to the paper's edge for a text past the sheet's last
+    /// column, and the cells whose text is cut where the page ends
+    /// (`accurate::overflow`).
+    pub overflow: super::overflow::Overflow,
+    /// Formula cells that had no stored result, calculated before the
+    /// sheet was laid out, and those that could not be
+    /// (`pipeline::formula_results`).
+    pub formulas: crate::pipeline::formula_results::Calculated,
 }
 
 impl std::fmt::Display for WorkbookPdfReport {
@@ -123,6 +150,18 @@ impl std::fmt::Display for WorkbookPdfReport {
         }
         if self.rows.fitted > 0 {
             write!(f, ", {} row(s) fitted to their text", self.rows.fitted)?;
+        }
+        if self.formulas.results > 0 {
+            write!(f, ", {} formula result(s) calculated: the file stores none", self.formulas.results)?;
+        }
+        if self.formulas.not_calculated > 0 {
+            write!(f, ", {} formula(s) with no stored result not calculated (an array, a circle, or past what the calculator is given)", self.formulas.not_calculated)?;
+        }
+        if self.overflow.cut_at_the_page > 0 {
+            write!(f, ", {} cell(s) with text longer than the page: cut at the page's edge, as Excel prints it", self.overflow.cut_at_the_page)?;
+        }
+        if self.overflow.cut_at_the_column > 0 {
+            write!(f, ", {} cell(s) with text longer than the sheet's last column: cut there (the sheet prints its gridlines or headings, is centred, or has a print area)", self.overflow.cut_at_the_column)?;
         }
         if !self.text_fonts.not_found.is_empty() {
             write!(f, ", font not found: {} (measured and drawn in a standard PDF font: numbers may not fit their columns)", self.text_fonts.not_found.join(", "))?;
@@ -197,6 +236,9 @@ pub fn workbook_to_pdf(input: &Path, out: &Path) -> anyhow::Result<WorkbookPdfRe
         let (book, report) = crate::pipeline::to_md::read_workbook(&bytes).with_context(|| format!("reading {}", input.display()))?;
         (book, report.warnings)
     };
+    // The results of the formulas the file stores none for: a blank cell
+    // on the page is not what the application shows (`formula_results`).
+    let formulas = crate::pipeline::formula_results::calculate(&mut book);
     // The faces for what the standard fonts lack, before anything is
     // measured: a cell is as wide as the glyphs that will be drawn in it.
     let glyph_fonts = super::fonts::fallback_families();
@@ -217,11 +259,14 @@ pub fn workbook_to_pdf(input: &Path, out: &Path) -> anyhow::Result<WorkbookPdfRe
     // faces and at the widths just set (Sprints/S22).
     let rows = super::rows::fit(&mut book);
     log::debug!("{}: rows {:?}", input.display(), rows);
-    let laid_out = layouts(&book, &PrintOptions { all_sheets: true, ..Default::default() });
+    let mut laid_out = layouts(&book, &PrintOptions { all_sheets: true, ..Default::default() });
     let pages: usize = laid_out.iter().map(|sheet| sheet.pages.len()).sum();
     if pages == 0 {
         anyhow::bail!("{}: the workbook has nothing to print: no visible sheet holds a cell or a picture", input.display());
     }
+    // A text past the sheet's last column gets the paper's room, as Excel
+    // prints it; what is past the edge is counted (Sprints/S48).
+    let overflow = super::overflow::widen(&mut book, &mut laid_out);
     let name = input.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
     let pdf = render_pdf(&book, &laid_out, &name, &name).map_err(|e| anyhow::anyhow!("rendering {}: {e}", input.display()))?;
     super::super::write_out(out, &pdf.bytes)?;
@@ -236,6 +281,8 @@ pub fn workbook_to_pdf(input: &Path, out: &Path) -> anyhow::Result<WorkbookPdfRe
         glyph_fonts: glyph_fonts.to_vec(),
         text_fonts,
         rows,
+        overflow,
+        formulas,
     })
 }
 

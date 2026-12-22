@@ -1,0 +1,15 @@
+[package]
+name = "xxun-odp"
+version = "0.19.0"
+edition = "2024"
+license = "MIT OR Apache-2.0"
+rust-version = "1.95"
+description = "OpenDocument presentation (.odp) import, content level, into deckcraft's model"
+
+[dependencies]
+deckcraft-model = { git = "https://github.com/storytold/deckcraft", rev = "7fbdc085ebfd6ded43abd3d12a87377a7a0fa852" }
+deckcraft-geom = { git = "https://github.com/storytold/deckcraft", rev = "7fbdc085ebfd6ded43abd3d12a87377a7a0fa852" }
+deckcraft-color = { git = "https://github.com/storytold/deckcraft", rev = "7fbdc085ebfd6ded43abd3d12a87377a7a0fa852" }
+roxmltree = "0.20"
+zip = { version = "9", default-features = false, features = ["deflate"] }
+thiserror = "2"

@@ -18,11 +18,11 @@ pub struct Cli {
 
 #[derive(Subcommand, Debug)]
 pub enum Command {
-    /// Convert legacy Word .doc (97-2003, 6.0/95) and .rtf files to .docx
+    /// Convert legacy Word .doc (97-2003, 6.0/95) and .rtf files to .docx; so an .odt, and a .wps that WPS Writer saved as a Word document
     Docx(ConvertArgs),
-    /// Convert legacy Excel 97-2003 .xls workbooks to .xlsx
+    /// Convert legacy Excel 97-2003 .xls workbooks to .xlsx; a .et WPS Spreadsheets saved so as the workbook it is, an .ods for its data
     Xlsx(ConvertArgs),
-    /// Convert legacy PowerPoint 97-2003 .ppt decks to .pptx
+    /// Convert legacy PowerPoint 97-2003 .ppt decks to .pptx; a .dps WPS Presentation saved so as the deck it is; so an .odp, at the content level
     Pptx(ConvertArgs),
     /// Convert .doc/.docx/.rtf, .ppt/.pptx and .xls to PDF; and an .svg or .svgz
     /// drawing given by name to one page of its size, text selectable

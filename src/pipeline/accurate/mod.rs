@@ -15,6 +15,7 @@
 pub mod deck;
 pub mod fonts;
 pub mod metrics;
+pub mod overflow;
 pub mod rows;
 pub mod sheets;
 pub mod word;

@@ -716,7 +716,8 @@ fn directory_walk_collects_every_legacy_format() {
     for t in [xxun::pipeline::Target::Xlsx, xxun::pipeline::Target::Pptx] {
         assert!(!t.is_typeset(), "in-process targets need no admission control");
     }
-    assert_eq!(xxun::pipeline::Target::Pptx.accepts(), &["ppt", "pps", "pot"]);
+    // …and an OpenDocument presentation, by the reader of its own (Sprints/S51).
+    assert_eq!(xxun::pipeline::Target::Pptx.accepts(), &["ppt", "pps", "pot", "odp"]);
     let pdf_accepts = xxun::pipeline::Target::Pdf.accepts();
     for ext in ["doc", "docx", "ppt", "pptx", "pps", "pot"] {
         assert!(pdf_accepts.contains(&ext), "pdf accepts {ext}");
@@ -1230,6 +1231,62 @@ fn rows_without_a_height_are_fitted_to_their_text() {
     assert!(results[0].2.starts_with("2 pages, 1 sheet(s), 6 row(s) fitted to their text"), "note was {:?}", results[0].2);
     let results = run("pdf", &fixtures.join("rows-fit.xls"), &tmp.path().join("xls"));
     assert!(results[0].2.starts_with("2 pages, 1 sheet(s)") && !results[0].2.contains("fitted"), "note was {:?}", results[0].2);
+}
+
+/// A text longer than the sheet's last column was cut at the column's
+/// edge; Excel prints it up to the paper's edge and cuts it there.
+/// `overflow.xlsx` has five sheets: a long English text alone, a long
+/// Chinese text alone, a text a cell to its right ends, a text with room
+/// inside the used range, and a sheet that prints its gridlines, which
+/// keeps its page as it was. The page count does not move, and the note
+/// counts what is cut where (Sprints/S48). What each page shows is read
+/// with PyMuPDF in the sprint's record.
+#[test]
+fn a_text_past_the_last_column_gets_the_papers_room() {
+    let tmp = tempfile::tempdir().unwrap();
+    let src = PathBuf::from(FIX).join("xls-overflow").join("overflow.xlsx");
+    let results = run("pdf", &src, &tmp.path().join("out"));
+    assert_eq!(results[0].1, "done");
+    let note = &results[0].2;
+    assert!(note.starts_with("5 pages, 5 sheet(s)"), "note was {note:?}");
+    assert!(note.contains("2 cell(s) with text longer than the page: cut at the page's edge, as Excel prints it"), "note was {note:?}");
+    assert!(note.contains("2 cell(s) with text longer than the sheet's last column: cut there"), "the sheet that prints its gridlines: {note:?}");
+}
+
+/// A formula without a stored result printed nothing: Excel stores each
+/// result beside its formula, and calculates it on opening a workbook a
+/// program wrote without them. `no-cached-value.xlsx` has thirteen — a sum
+/// with a number format, the error values, a chain listed total first,
+/// references to other sheets — and a sheet with two stored results that
+/// differ from what the formulas give. The note counts what was calculated,
+/// and the IR's Markdown shows each result beside its formula; the stored
+/// results stay as stored (Sprints/S48).
+#[test]
+fn a_formula_with_no_stored_result_is_calculated() {
+    let tmp = tempfile::tempdir().unwrap();
+    let src = PathBuf::from(FIX).join("xls-formulas").join("no-cached-value.xlsx");
+    let results = run("pdf", &src, &tmp.path().join("pdf"));
+    assert_eq!(results[0].1, "done");
+    assert!(results[0].2.starts_with("5 pages, 5 sheet(s), 13 formula result(s) calculated: the file stores none"), "note was {:?}", results[0].2);
+    let out = tmp.path().join("md");
+    run_with(&["--ir-mode"], "md", &src, &out);
+    let notes = notes_of(&out);
+    assert_eq!(notes[0].1, "done");
+    assert!(notes[0].2.contains("13 formula result(s) calculated: the file stores none"), "note was {:?}", notes[0].2);
+    let md = std::fs::read_to_string(out.join("no-cached-value.md")).unwrap();
+    for shown in [
+        "| 4 | 合计 | $140.00 $=SUM(B2:B3)$ | #N/A $=NA()$ |",
+        "#DIV/0! $=1/0$",
+        "#NAME? $=NOSUCHFUNCTION(1)$",
+        "#VALUE! $=B2+\"x\"$",
+        "| 1 | 45 $=A3+A4$ |",
+        "| 3 | 20 $=A2*2$ |",
+        "| 1 | 99 $=1+1$ |",
+        "| 1 | 101 $=Sum!B2+1$ |",
+        "| 1 | 合计: 140 $=\"合计: \"&SUM(Sum!B2:B3)$ |",
+    ] {
+        assert!(md.contains(shown), "{shown:?} is not in the Markdown:\n{md}");
+    }
 }
 
 /// A workbook the print engine refuses — Excel 95 — still gets a PDF with

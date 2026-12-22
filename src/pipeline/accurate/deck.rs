@@ -35,6 +35,9 @@ pub struct PptxReport {
     /// Slides the file lists but whose objects could not be read.
     pub unreadable_slides: usize,
     pub objects: DeckObjects,
+    /// What the reader says it did not carry: of an OpenDocument
+    /// presentation, what was left at the content level (Sprints/S51).
+    pub notices: Vec<String>,
 }
 
 impl std::fmt::Display for PptxReport {
@@ -42,6 +45,9 @@ impl std::fmt::Display for PptxReport {
         write!(f, "{} slides, {} images{}", self.slides, self.images, self.objects)?;
         if self.unreadable_slides > 0 {
             write!(f, ", {} unreadable slide(s)", self.unreadable_slides)?;
+        }
+        for n in &self.notices {
+            write!(f, "; {n}")?;
         }
         Ok(())
     }
@@ -111,7 +117,7 @@ pub(crate) fn write_pptx(pres: &Presentation, out: &Path) -> anyhow::Result<()> 
 /// accurate mode; the default `pptx` target uses the same reader for every
 /// deck deckcraft can read (`pipeline::to_pptx`).
 pub fn ppt_to_pptx(input: &Path, out: &Path, cfg: &RunConfig) -> anyhow::Result<PptxReport> {
-    let (pres, unreadable, objects) = read_legacy(input)?;
+    let (pres, unreadable, objects, notices) = read_deck_any(input)?;
     reject_unreadable(&unreadable, cfg)?;
     write_pptx(&pres, out)?;
     Ok(PptxReport {
@@ -119,7 +125,23 @@ pub fn ppt_to_pptx(input: &Path, out: &Path, cfg: &RunConfig) -> anyhow::Result<
         images: count_pictures(&pres),
         unreadable_slides: unreadable.len(),
         objects,
+        notices,
     })
+}
+
+/// [`read_legacy`], and first an OpenDocument presentation, by its bytes
+/// (Sprints/S51): there is no bundled engine for it, so both modes read it
+/// here. Returns the reader's notices with it.
+pub(crate) fn read_deck_any(input: &Path) -> anyhow::Result<(Presentation, Vec<String>, DeckObjects, Vec<String>)> {
+    let bytes = std::fs::read(input).with_context(|| format!("reading {}", input.display()))?;
+    if xxun_odp::sniff(&bytes) {
+        let (pres, notices) = xxun_odp::import(&bytes).with_context(|| format!("reading {}", input.display()))?;
+        let objects = DeckObjects::default();
+        return Ok((pres, Vec::new(), objects, notices));
+    }
+    let (pres, unreadable, embedded) = xxun_ppt::import_with_objects(&bytes).with_context(|| format!("reading {}", input.display()))?;
+    let objects = DeckObjects { links: count_links(&pres), embedded: embedded.len() };
+    Ok((pres, unreadable, objects, Vec::new()))
 }
 
 /// What a deck → PDF conversion did.
@@ -130,6 +152,9 @@ pub struct DeckPdfReport {
     pub hidden_slides: usize,
     /// Slides the file lists but whose objects could not be read.
     pub unreadable_slides: usize,
+    /// The reader's notices (an OpenDocument presentation: what was left
+    /// at the content level).
+    pub notices: Vec<String>,
 }
 
 impl std::fmt::Display for DeckPdfReport {
@@ -140,6 +165,9 @@ impl std::fmt::Display for DeckPdfReport {
         }
         if self.unreadable_slides > 0 {
             write!(f, ", {} unreadable", self.unreadable_slides)?;
+        }
+        for n in &self.notices {
+            write!(f, "; {n}")?;
         }
         Ok(())
     }
@@ -153,7 +181,7 @@ pub fn deck_to_pdf(input: &Path, out: &Path, cfg: &RunConfig) -> anyhow::Result<
         log::debug!("Symbol is drawn in {family}");
     }
     let bytes = std::fs::read(input).with_context(|| format!("reading {}", input.display()))?;
-    let (pres, unreadable) = read_deck(&bytes)
+    let (pres, unreadable, notices) = read_deck_report(&bytes)
         .with_context(|| format!("reading {}", input.display()))?;
     reject_unreadable(&unreadable, cfg)?;
     let options = xxun_deck_pdf::PdfOptions { dpi: cfg.pdf_dpi, ..Default::default() };
@@ -164,22 +192,20 @@ pub fn deck_to_pdf(input: &Path, out: &Path, cfg: &RunConfig) -> anyhow::Result<
         slides: pres.slides.iter().filter(|slide| !slide.hidden).count(),
         hidden_slides: pres.slides.iter().filter(|slide| slide.hidden).count(),
         unreadable_slides: unreadable.len(),
+        notices,
     })
-}
-
-/// Read a deck by its content rather than its extension: a legacy compound
-/// file first, then an OOXML package. Returns the slides the file lists but
-/// whose objects could not be read.
-fn read_deck(bytes: &[u8]) -> anyhow::Result<(Presentation, Vec<String>)> {
-    let (pres, unreadable, _notices) = read_deck_report(bytes)?;
-    Ok((pres, unreadable))
 }
 
 /// [`read_deck`], also returning the reader's notices: what the OOXML
 /// reader repaired, and what the legacy reader does not read at all.
 pub(crate) fn read_deck_report(bytes: &[u8]) -> anyhow::Result<(Presentation, Vec<String>, Vec<String>)> {
-    read_deck_data(bytes).map(|(pres, unreadable, notices, _)| (pres, unreadable, notices))
+    // Only what is not carried at all is said in the note of a deck; what
+    // the OOXML reader repaired goes to the Markdown's.
+    read_deck_data(bytes).map(|(pres, unreadable, notices, _)| (pres, unreadable, notices.into_iter().filter(|n| n.starts_with(ODP_NOTICE)).collect()))
 }
+
+/// How the notice of an OpenDocument presentation begins.
+pub(crate) const ODP_NOTICE: &str = "Imported from an OpenDocument presentation";
 
 /// The table of numbers an embedded object holds, as a chart of the IR:
 /// the first row names the categories, the first cell of each later row a
@@ -258,6 +284,12 @@ fn embedded_chart(object: &xxun_ppt::Embedded) -> Option<crate::ir::Chart> {
 /// [`read_deck_report`], and the data of the charts and sheets embedded
 /// in a legacy deck, by the shape that shows each.
 pub(crate) fn read_deck_data(bytes: &[u8]) -> anyhow::Result<(Presentation, Vec<String>, Vec<String>, std::collections::HashMap<deckcraft_model::ShapeId, crate::ir::Chart>)> {
+    // An OpenDocument presentation: by its bytes, before the zip reader of
+    // OOXML takes it for a damaged package (Sprints/S51).
+    if xxun_odp::sniff(bytes) {
+        let (pres, notices) = xxun_odp::import(bytes)?;
+        return Ok((pres, Vec::new(), notices, std::collections::HashMap::new()));
+    }
     if xxun_ppt::sniff(bytes) {
         let (pres, unreadable, embedded) = xxun_ppt::import_with_objects(bytes)?;
         let charts: std::collections::HashMap<_, _> = embedded.iter().filter_map(|object| Some((object.shape, embedded_chart(object)?))).collect();

@@ -40,10 +40,22 @@ pub struct PptxReport {
     /// Written by the lenient reader because deckcraft refused the file.
     pub salvaged: bool,
     pub objects: deck::DeckObjects,
+    /// The reader's notices (an OpenDocument presentation: what was left
+    /// at the content level).
+    pub notices: Vec<String>,
 }
 
 /// Convert one legacy `.ppt` into `out` (.pptx).
 pub fn ppt_to_pptx(input: &Path, out: &Path, cfg: &RunConfig) -> anyhow::Result<PptxReport> {
+    // An OpenDocument presentation has no bundled engine: it is read here
+    // in both modes (Sprints/S51), and its note says what was left out.
+    if let Ok(bytes) = std::fs::read(input)
+        && xxun_odp::sniff(&bytes)
+    {
+        let (pres, notices) = xxun_odp::import(&bytes).with_context(|| format!("reading {}", input.display()))?;
+        deck::write_pptx(&pres, out)?;
+        return Ok(PptxReport { slides: pres.slides.len(), images: deck::count_pictures(&pres), notices, ..Default::default() });
+    }
     match deck::read_legacy(input) {
         Ok((pres, unreadable, objects)) => {
             if cfg.strict && !unreadable.is_empty() {
@@ -57,6 +69,7 @@ pub fn ppt_to_pptx(input: &Path, out: &Path, cfg: &RunConfig) -> anyhow::Result<
                 has_macros: has_macros(input, cfg),
                 salvaged: false,
                 objects,
+                notices: Vec::new(),
             })
         }
         // A strict run does not salvage: a deck the engine cannot read is an error.
@@ -87,6 +100,7 @@ fn salvage(input: &Path, out: &Path) -> anyhow::Result<PptxReport> {
             has_macros: ppt.has_macros(),
             salvaged: false,
             objects: deck::DeckObjects::default(),
+            notices: Vec::new(),
         })
         .unwrap_or_default();
     doc.save_as(out).with_context(|| format!("writing {}", out.display()))?;
@@ -117,6 +131,9 @@ impl std::fmt::Display for PptxReport {
         }
         if self.salvaged {
             write!(f, ", salvaged: layout not kept")?;
+        }
+        for n in &self.notices {
+            write!(f, "; {n}")?;
         }
         Ok(())
     }

@@ -35,12 +35,8 @@ fn run_with_code(cmd: &mut Command, expected: i32) -> String {
 fn md_output_structure_and_media_bytes() {
     let tmp = tempfile::tempdir().unwrap();
     let media = tmp.path().join("assets");
-    let n = xxun::pipeline::to_md::to_markdown_with_media(
-        &fixture("sample1.docx"),
-        &tmp.path().join("sample1.md"),
-        &media,
-    )
-    .unwrap();
+    let input = fixture("sample1.docx");
+    let n = xxun::pipeline::to_md::to_markdown_with_media(&input, &tmp.path().join("sample1.md"), &media, &xxun::discover::format_of(&input).unwrap()).unwrap();
     assert!(n >= 1, "expected at least one image, got {n}");
 
     let md = std::fs::read_to_string(tmp.path().join("sample1.md")).unwrap();
@@ -471,7 +467,8 @@ fn a_doc_goes_through_the_reader_that_keeps_it() {
         codepage: None,
         outside_pictures: false,
     };
-    let report = xxun::pipeline::to_md::to_markdown_via_ir(&fixture("doc/simple-table.doc"), &out, &tmp.path().join("media"), &cfg).unwrap();
+    let input = fixture("doc/simple-table.doc");
+    let report = xxun::pipeline::to_md::to_markdown_via_ir(&input, &out, &tmp.path().join("media"), &cfg, &xxun::discover::format_of(&input).unwrap()).unwrap();
     assert_eq!(report.engine, "wordcraft");
     assert!(report.blocks > 1, "{report}");
     let json: serde_json::Value = serde_json::from_slice(&std::fs::read(out.with_extension("json")).unwrap()).unwrap();
@@ -536,7 +533,7 @@ fn ir_mode_writes_a_workbook_row_by_row_with_what_each_cell_shows() {
         "|  | A | B | C | D | E | F | G | H | I |\n|---|---|---|---|---|---|---|---|---|---|\n| 1 | Item | Qty | Price |",
         "| 2 | Apple | 3 | 1.5 |  |  |  | 12.5% | 2023-03-15 | ¥1,234.50 |",
         "| 3 | [Pear](https://example.com/pear) | 4 | 0.8 |",
-        "| 4 | Total | 7 $=SUM(B2:B3)$ | 7.7 $=SUMPRODUCT(B2:B3,C2:C3)$ | #DIV/0! $=1/0$ | Total: 7.70 $=CONCATENATE(\"Total: \",TEXT(C4,\"0.00\"))$ | \\[=VLOOKUP(\"x\",A2:C3,2,FALSE)\\] |",
+        "| 4 | Total | 7 $=SUM(B2:B3)$ | 7.7 $=SUMPRODUCT(B2:B3,C2:C3)$ | #DIV/0! $=1/0$ | Total: 7.70 $=CONCATENATE(\"Total: \",TEXT(C4,\"0.00\"))$ | #N/A $=VLOOKUP(\"x\",A2:C3,2,FALSE)$ |",
         // A row with nothing in it is an empty row; two or more are a gap. A
         // link to a cell of another sheet leads to that sheet's section.
         "| 5 |  |  |  |  |  |  |  |  |  |\n| 6 | after one gap |",
@@ -576,9 +573,11 @@ fn ir_mode_writes_a_workbook_row_by_row_with_what_each_cell_shows() {
     let failed = cell(&json, 0, 3, 3).unwrap();
     assert_eq!((failed["value"]["Error"].as_str(), failed["shown"].as_str()), (Some("#DIV/0!"), Some("#DIV/0!")));
     assert_eq!(cell(&json, 0, 3, 4).unwrap()["value"]["Text"], "Total: 7.70");
-    let unsaved = cell(&json, 0, 3, 5).unwrap();
-    assert!(unsaved["value"]["Empty"].is_null(), "nothing saved: {unsaved}");
-    assert_eq!((unsaved["shown"].as_str(), unsaved["formula"]["text"].as_str()), (Some(""), Some("VLOOKUP(\"x\",A2:C3,2,FALSE)")));
+    // The file stores no result for this one: it is calculated before the IR
+    // is made, and `#N/A` is what the application shows (Sprints/S48).
+    let calculated = cell(&json, 0, 3, 5).unwrap();
+    assert_eq!((calculated["value"]["Error"].as_str(), calculated["shown"].as_str()), (Some("#N/A"), Some("#N/A")));
+    assert_eq!(calculated["formula"]["text"].as_str(), Some("VLOOKUP(\"x\",A2:C3,2,FALSE)"));
     assert_eq!(cell(&json, 0, 2, 0).unwrap()["hyperlink"]["External"], "https://example.com/pear");
     // The file says `#Bulk!A1` as a relationship; the IR knows it for a place in this workbook.
     assert_eq!(cell(&json, 0, 8, 0).unwrap()["hyperlink"], serde_json::json!({"Anchor": "Bulk!A1"}));
@@ -597,6 +596,7 @@ fn ir_mode_writes_a_workbook_row_by_row_with_what_each_cell_shows() {
 
     let timing = std::fs::read_to_string(out.join(".timing.csv")).unwrap();
     assert!(timing.contains("ir: gridcraft engine, 4 sheet(s), 3,010 row(s), 9,021 cell(s), 5 formula(s);"), "{timing}");
+    assert!(timing.contains("1 formula result(s) calculated: the file stores none"), "{timing}");
 }
 
 #[test]
@@ -633,19 +633,12 @@ fn a_workbook_that_cannot_be_written_leaves_nothing_behind() {
 #[test]
 fn a_file_that_is_no_workbook_is_refused_with_what_it_is() {
     let tmp = tempfile::tempdir().unwrap();
-    // A legacy deck (a compound file), a text file and a picture, each under a workbook's name.
-    let mut cases = Vec::new();
-    for (source, name, why) in [
-        (fixture("ppt/WithMaster.ppt"), "deck.xlsx", "a compound file with no Excel workbook stream that can be read, and no package inside"),
-        (fixture("src/red.png"), "picture.xlsx", "not a workbook: neither an OOXML package"),
-    ] {
-        let path = tmp.path().join(name);
-        std::fs::copy(source, &path).unwrap();
-        cases.push((path, why));
-    }
+    // A text file and a picture, each under a workbook's name.
+    let picture = tmp.path().join("picture.xlsx");
+    std::fs::copy(fixture("src/red.png"), &picture).unwrap();
     let text = tmp.path().join("notes.xlsx");
     std::fs::write(&text, "name,qty\napple,3\n").unwrap();
-    cases.push((text, "a text file, not a workbook"));
+    let cases = [(picture, "not a workbook: neither an OOXML package"), (text, "a text file, not a workbook")];
     for (input, why) in cases {
         let out = tmp.path().join(format!("out-{}", input.file_stem().unwrap().to_string_lossy()));
         let stderr = run_with_code(bin().args(["md", input.to_str().unwrap(), "-o", out.to_str().unwrap(), "--ir-mode"]), 1);
@@ -654,6 +647,14 @@ fn a_file_that_is_no_workbook_is_refused_with_what_it_is() {
         let left: Vec<String> = std::fs::read_dir(&out).unwrap().map(|e| e.unwrap().file_name().to_string_lossy().into_owned()).filter(|name| name != ".timing.csv").collect();
         assert!(left.is_empty(), "nothing written for {}: {left:?}", input.display());
     }
+    // A legacy deck under a workbook's name is the deck it is, by its bytes
+    // (Sprints/S48): it was refused as a workbook that could not be read.
+    let deck = tmp.path().join("deck.xlsx");
+    std::fs::copy(fixture("ppt/WithMaster.ppt"), &deck).unwrap();
+    let out = tmp.path().join("out-deck");
+    run_ok(bin().args(["md", deck.to_str().unwrap(), "-o", out.to_str().unwrap(), "--ir-mode"]));
+    let json: serde_json::Value = serde_json::from_slice(&std::fs::read(out.join("deck.json")).unwrap()).unwrap();
+    assert!(json["ir"]["kind"]["Slides"].is_object(), "a deck in the IR: {}", json["ir"]["kind"]);
 }
 
 /// Runs `xxun md` on the deck fixture with the given extra flags; returns the
@@ -908,4 +909,283 @@ fn a_big_file_in_a_subprocess_converts_as_the_run_was_told() {
     // The IR is beside it, as in the parent.
     let json: serde_json::Value = serde_json::from_slice(&std::fs::read(out.join("sample.json")).unwrap()).unwrap();
     assert_eq!(json["source"]["mode"], "ir");
+}
+
+// --- a name that lies ------------------------------------------------------
+
+/// Read a run's notes as (file stem, status, note), from `.timing.csv`.
+fn notes_of(out: &Path) -> Vec<(String, String, String)> {
+    let csv = std::fs::read_to_string(out.join(".timing.csv")).expect(".timing.csv");
+    csv.lines()
+        .skip(1)
+        .filter_map(|l| {
+            let mut parts = l.splitn(5, ',');
+            let status = parts.next()?.to_string();
+            let _ = parts.next()?;
+            let _ = parts.next()?;
+            let _ = parts.next()?;
+            let rest = parts.next()?.strip_prefix('"')?;
+            let (path, note) = rest.split_once("\",\"")?;
+            let stem = Path::new(path).file_stem()?.to_string_lossy().into_owned();
+            Some((stem, status, note.trim_end_matches('"').to_string()))
+        })
+        .collect()
+}
+
+/// `xxun TARGET FILE -o OUT --force`, with flags: the notes of the run.
+fn convert(target: &str, file: &Path, out: &Path, flags: &[&str]) -> Vec<(String, String, String)> {
+    let run = bin().args([target]).arg(file).arg("-o").arg(out).arg("--force").args(flags).output().expect("spawn xxun");
+    assert!(run.status.success(), "{target} on {} failed\n{}", file.display(), String::from_utf8_lossy(&run.stderr));
+    notes_of(out)
+}
+
+/// The pages of a PDF: its page objects.
+fn pages_of(pdf: &[u8]) -> usize {
+    pdf.windows(12).filter(|w| w.starts_with(b"/Type /Page") && w[11] != b's').count()
+}
+
+/// A file whose extension lies was refused, failed or rebuilt from its
+/// text. One that already is what the target makes is written as it is,
+/// byte for byte; the others are read by what their bytes are on every
+/// target (Sprints/S48). The fixtures are copies of files of the
+/// repository under a false extension.
+#[test]
+fn a_file_whose_name_lies_is_read_by_its_bytes() {
+    let tmp = tempfile::tempdir().unwrap();
+    let original = |name: &str| std::fs::read(fixture(name)).unwrap();
+    let as_named = |name: &str, false_name: &str| {
+        let copy = tmp.path().join(false_name);
+        std::fs::copy(fixture(name), &copy).unwrap();
+        copy
+    };
+    let docx = as_named("ir/sample.docx", "letter.doc");
+    let deck = as_named("ir/deck.pptx", "show.ppt");
+    let letter = as_named("ir/sample.docx", "letter.pdf");
+    let page = as_named("reference/office/d01_paragraphs.pdf", "page.docx");
+
+    // Already what the target makes: the file itself.
+    let out = tmp.path().join("docx");
+    let notes = convert("docx", &docx, &out, &[]);
+    assert_eq!(notes[0].1, "done");
+    assert!(notes[0].2.starts_with("copied as it is: a Word document (.docx) named .doc"), "note was {:?}", notes[0].2);
+    assert_eq!(std::fs::read(out.join("letter.docx")).unwrap(), original("ir/sample.docx"));
+    let out = tmp.path().join("pptx");
+    let notes = convert("pptx", &deck, &out, &[]);
+    assert!(notes[0].2.starts_with("copied as it is: a PowerPoint presentation (.pptx) named .ppt"), "note was {:?}", notes[0].2);
+    assert_eq!(std::fs::read(out.join("show.pptx")).unwrap(), original("ir/deck.pptx"));
+    let out = tmp.path().join("pdf-from-pdf");
+    let notes = convert("pdf", &page, &out, &[]);
+    assert!(notes[0].2.starts_with("copied as it is: a PDF named .docx"), "note was {:?}", notes[0].2);
+    assert_eq!(std::fs::read(out.join("page.pdf")).unwrap(), original("reference/office/d01_paragraphs.pdf"));
+
+    // A `.docx` named `.pdf`: the page the Word engine lays out, and the `.docx` itself.
+    let out = tmp.path().join("pdf");
+    let notes = convert("pdf", &letter, &out, &[]);
+    assert_eq!(notes[0].1, "done", "{:?}", notes[0].2);
+    assert!(notes[0].2.starts_with("1 pages, 1 tables, 1 pictures"), "note was {:?}", notes[0].2);
+    let truth = tmp.path().join("truth");
+    convert("pdf", &fixture("ir/sample.docx"), &truth, &[]);
+    let printed = std::fs::read(out.join("letter.pdf")).unwrap();
+    assert_eq!(pages_of(&printed), pages_of(&std::fs::read(truth.join("sample.pdf")).unwrap()), "as many pages as under its own name");
+    let out = tmp.path().join("docx-from-pdf");
+    convert("docx", &letter, &out, &[]);
+    assert_eq!(std::fs::read(out.join("letter.docx")).unwrap(), original("ir/sample.docx"));
+
+    // The Markdown target, which read by the name alone: what the true name
+    // gives (the same stem, since the media folder is named after it).
+    let out = tmp.path().join("md-doc");
+    convert("md", &docx, &out, &[]);
+    convert("md", &as_named("ir/sample.docx", "letter.docx"), &truth.join("md"), &[]);
+    assert_eq!(std::fs::read(out.join("letter.md")).unwrap(), std::fs::read(truth.join("md").join("letter.md")).unwrap());
+    let out = tmp.path().join("md-ppt");
+    convert("md", &deck, &out, &[]);
+    convert("md", &as_named("ir/deck.pptx", "show.pptx"), &truth.join("md"), &[]);
+    assert_eq!(std::fs::read(out.join("show.md")).unwrap(), std::fs::read(truth.join("md").join("show.md")).unwrap());
+
+    // A PDF is no input of the Markdown target: skipped, and said to be one.
+    let out = tmp.path().join("md-pdf");
+    let notes = convert("md", &page, &out, &[]);
+    assert_eq!(notes[0].1, "skipped");
+    assert!(notes[0].2.ends_with("page.docx is a PDF: this target reads documents, workbooks and decks"), "note was {:?}", notes[0].2);
+    assert!(!out.join("page.md").exists());
+}
+
+/// What the bytes say a file is, where its name says otherwise
+/// (`discover::format_of`); a file whose name agrees with its signature is
+/// not opened beyond its first page.
+#[test]
+fn the_format_is_what_the_bytes_say() {
+    use xxun::discover::format_of;
+    let tmp = tempfile::tempdir().unwrap();
+    let named = |name: &str, false_name: &str| {
+        let copy = tmp.path().join(false_name);
+        std::fs::copy(fixture(name), &copy).unwrap();
+        copy
+    };
+    assert_eq!(format_of(&fixture("ir/sample.docx")).unwrap(), "docx");
+    assert_eq!(format_of(&fixture("ir/deck.pptx")).unwrap(), "pptx");
+    assert_eq!(format_of(&named("ir/sample.docx", "letter.doc")).unwrap(), "docx");
+    assert_eq!(format_of(&named("ir/deck.pptx", "show.ppt")).unwrap(), "pptx");
+    assert_eq!(format_of(&named("ir/sample.docx", "letter.pdf")).unwrap(), "docx");
+    assert_eq!(format_of(&named("reference/office/d01_paragraphs.pdf", "page.docx")).unwrap(), "pdf");
+    assert_eq!(format_of(&fixture("xls-rows/rows-fit.xls")).unwrap(), "xls");
+    assert_eq!(format_of(&fixture("xls-rows/rows-fit.xlsx")).unwrap(), "xlsx");
+    assert_eq!(format_of(&named("xls-rows/rows-fit.xlsx", "book.xls")).unwrap(), "xlsx");
+    assert_eq!(format_of(&named("xls-rows/rows-fit.xls", "book.docx")).unwrap(), "xls");
+    assert_eq!(format_of(&named("xls-rows/rows-fit.xls", "book.ppt")).unwrap(), "xls");
+    // Nothing the bytes name: the name stands.
+    let plain = tmp.path().join("notes.docx");
+    std::fs::write(&plain, b"a,b\n1,2\n").unwrap();
+    assert_eq!(format_of(&plain).unwrap(), "docx");
+}
+
+/// WPS Office names a document, a workbook and a deck its own way (`.wps`,
+/// `.et`, `.dps`); what they are, their bytes say, and each target takes
+/// them for that (Sprints/S49). The fixtures are files of the repository
+/// under those names: what comes out is what their own names give.
+#[test]
+fn a_file_wps_named_is_taken_for_what_it_is() {
+    let tmp = tempfile::tempdir().unwrap();
+    let as_named = |name: &str, wps_name: &str| {
+        let copy = tmp.path().join(wps_name);
+        std::fs::copy(fixture(name), &copy).unwrap();
+        copy
+    };
+    let letter = as_named("doc/simple-table.doc", "letter.wps");
+    let book = as_named("xls/TwoSheetsOneHidden.xls", "book.et");
+    let show = as_named("ppt/45537_Footer.ppt", "show.dps");
+    for (target, file, made) in [("docx", &letter, "letter.docx"), ("xlsx", &book, "book.xlsx"), ("pptx", &show, "show.pptx")] {
+        let out = tmp.path().join(format!("wps-{target}"));
+        let notes = convert(target, file, &out, &[]);
+        assert_eq!(notes[0].1, "done", "{notes:?}");
+        let truth = tmp.path().join(format!("truth-{target}"));
+        convert(target, &fixture(match target {
+            "docx" => "doc/simple-table.doc",
+            "xlsx" => "xls/TwoSheetsOneHidden.xls",
+            _ => "ppt/45537_Footer.ppt",
+        }), &truth, &[]);
+        let own = std::fs::read_dir(&truth).unwrap().flatten().find(|e| e.path().extension().is_some_and(|e| e == target)).unwrap().path();
+        assert_eq!(std::fs::read(out.join(made)).unwrap(), std::fs::read(own).unwrap(), "{target}: the file its own name gives");
+        // And in fast mode, where the bundled engine took a file by its name.
+        let fast = tmp.path().join(format!("wps-{target}-fast"));
+        let notes = convert(target, file, &fast, &["--fast-mode"]);
+        assert_eq!(notes[0].1, "done", "{notes:?}");
+    }
+    // A directory walk takes them.
+    let out = tmp.path().join("pdf");
+    let notes = convert("pdf", tmp.path(), &out, &[]);
+    for stem in ["letter", "book", "show"] {
+        let note = notes.iter().find(|n| n.0 == stem).unwrap_or_else(|| panic!("{stem} not converted: {notes:?}"));
+        assert_eq!(note.1, "done", "{notes:?}");
+    }
+}
+
+/// An OpenDocument spreadsheet is a workbook to every target that reads
+/// one: written as `.xlsx` by the engine that reads it, printed, and read
+/// into the IR's Markdown (Sprints/S49). Its formula is written as the
+/// result the file stores, and the note says so.
+#[test]
+fn an_opendocument_spreadsheet_is_taken_for_a_workbook() {
+    let ods = fixture("odf/basic.ods");
+    assert_eq!(xxun::discover::format_of(&ods).unwrap(), "ods");
+    let tmp = tempfile::tempdir().unwrap();
+    let out = tmp.path().join("xlsx");
+    let notes = convert("xlsx", &ods, &out, &[]);
+    assert_eq!(notes[0].1, "done", "{notes:?}");
+    assert!(notes[0].2.contains("2 sheets") && notes[0].2.contains("a formula is written as the result the file stores"), "note was {:?}", notes[0].2);
+    let mut xlsx = zip::ZipArchive::new(std::io::Cursor::new(std::fs::read(out.join("basic.xlsx")).unwrap())).unwrap();
+    let mut part = |name: &str| -> String {
+        use std::io::Read;
+        let mut text = String::new();
+        xlsx.by_name(name).unwrap().read_to_string(&mut text).unwrap();
+        text
+    };
+    assert_eq!(part("xl/workbook.xml").matches("<sheet ").count(), 2);
+    let merged = part("xl/worksheets/sheet2.xml");
+    assert!(merged.contains("<mergeCell ref=\"A1:B1\"/>"), "{merged}");
+    assert!(part("xl/sharedStrings.xml").contains("Span two"));
+    let values = part("xl/worksheets/sheet1.xml");
+    assert!(values.contains("0.31"), "{values}");
+    assert!(part("xl/sharedStrings.xml").contains("ides of March"));
+
+    let out = tmp.path().join("pdf");
+    convert("pdf", &ods, &out, &[]);
+    let printed = std::fs::read(out.join("basic.pdf")).unwrap();
+    assert_eq!(pages_of(&printed), 2);
+}
+
+/// An OpenDocument text is a document to the targets that read one
+/// (Sprints/S50): the storytold ODT reader fills the model the RTF reader
+/// does, and the same writer and layout follow. A heading, a list and a
+/// table with a span come out as they would from a `.doc`.
+#[test]
+fn an_opendocument_text_is_taken_for_a_document() {
+    let odt = fixture("odf/text.odt");
+    assert_eq!(xxun::discover::format_of(&odt).unwrap(), "odt");
+    let tmp = tempfile::tempdir().unwrap();
+    for mode in [&[][..], &["--fast-mode"][..], &["--accurate-mode"][..]] {
+        let out = tmp.path().join(format!("docx-{}", mode.len()));
+        let notes = convert("docx", &odt, &out, mode);
+        assert_eq!(notes[0].1, "done", "{notes:?}");
+        let mut docx = zip::ZipArchive::new(std::io::Cursor::new(std::fs::read(out.join("text.docx")).unwrap())).unwrap();
+        let document = std::io::read_to_string(docx.by_name("word/document.xml").unwrap()).unwrap();
+        assert!(document.contains("OpenDocument text") && document.contains("free") && document.contains("<w:tbl>") && document.contains("<w:gridSpan w:val=\"2\"/>"), "{document}");
+        assert_eq!(document.matches("<w:numPr>").count(), 2, "the list's two items");
+        let out = tmp.path().join(format!("pdf-{}", mode.len()));
+        let notes = convert("pdf", &odt, &out, mode);
+        assert_eq!(notes[0].1, "done", "{notes:?}");
+        if mode.is_empty() || mode[0] == "--accurate-mode" {
+            // The document's own page, by the layout engine.
+            assert!(notes[0].2.starts_with("1 pages, 1 tables"), "note was {:?}", notes[0].2);
+        }
+        assert!(out.join("text.pdf").is_file());
+    }
+}
+
+/// An OpenDocument presentation is a deck (Sprints/S51): `pptx` writes its
+/// pages as slides through the reader this repository has for them, `pdf`
+/// one page per slide that is not hidden, at the page's own size; both
+/// say in the note what the reader left at the content level, and
+/// `--fast-mode` changes nothing, there being no bundled engine for it.
+#[test]
+fn an_opendocument_presentation_is_taken_for_a_deck() {
+    let odp = fixture("odf/deck.odp");
+    assert_eq!(xxun::discover::format_of(&odp).unwrap(), "odp");
+    let tmp = tempfile::tempdir().unwrap();
+    let notice = "Imported from an OpenDocument presentation at the content level: master pages, animations and transitions are not carried.";
+    for mode in [&[][..], &["--fast-mode"][..], &["--accurate-mode"][..]] {
+        let out = tmp.path().join(format!("pptx-{}", mode.len()));
+        let notes = convert("pptx", &odp, &out, mode);
+        assert_eq!(notes[0].1, "done", "{notes:?}");
+        assert_eq!(notes[0].2, format!("3 slides, 1 images; {notice}"), "note was {:?}", notes[0].2);
+        let mut pptx = zip::ZipArchive::new(std::io::Cursor::new(std::fs::read(out.join("deck.pptx")).unwrap())).unwrap();
+        // The picture as the package holds it, byte for byte.
+        use std::io::Read;
+        let mut fixture_zip = zip::ZipArchive::new(std::io::Cursor::new(std::fs::read(&odp).unwrap())).unwrap();
+        let mut png = Vec::new();
+        fixture_zip.by_name("Pictures/t.png").unwrap().read_to_end(&mut png).unwrap();
+        let mut copied = Vec::new();
+        pptx.by_name("ppt/media/image1.png").unwrap().read_to_end(&mut copied).unwrap();
+        assert_eq!(copied, png);
+        let slide = std::io::read_to_string(pptx.by_name("ppt/slides/slide1.xml").unwrap()).unwrap();
+        for text in ["OpenDocument ", "deck", "First point", "Nested", "A plain paragraph &amp; an entity", "Shapes hold text", "Region", "One wide cell"] {
+            assert!(slide.contains(&format!("<a:t>{text}</a:t>")), "{text} not on the slide: {slide}");
+        }
+        assert!(slide.contains("<a:tc gridSpan=\"2\">") && slide.contains("<a:prstGeom prst=\"ellipse\">"), "{slide}");
+
+        let out = tmp.path().join(format!("pdf-{}", mode.len()));
+        let notes = convert("pdf", &odp, &out, mode);
+        assert_eq!(notes[0].1, "done", "{notes:?}");
+        let pdf = std::fs::read(out.join("deck.pdf")).unwrap();
+        if mode.is_empty() || mode[0] == "--accurate-mode" {
+            assert_eq!(notes[0].2, format!("2 slides, 1 hidden; {notice}"), "note was {:?}", notes[0].2);
+        }
+        assert!(pdf.len() > 2_000);
+    }
+    let md = tmp.path().join("md");
+    convert("md", &odp, &md, &["--ir-mode"]);
+    let text = std::fs::read_to_string(md.join("deck.md")).unwrap();
+    for expected in ["OpenDocument **deck**", "First point", "Not shown", "Speaker notes of the first slide.", "One wide cell"] {
+        assert!(text.contains(expected), "{expected} not in the Markdown: {text}");
+    }
 }

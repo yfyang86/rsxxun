@@ -1,6 +1,7 @@
 //! Pipeline assembly: target formats, shared run context, per-file dispatch.
 
 pub mod accurate;
+pub mod formula_results;
 pub mod to_docx;
 pub mod to_md;
 pub mod to_pdf;
@@ -46,10 +47,10 @@ impl Target {
     /// Input extensions this target converts (others are skipped).
     pub fn accepts(self) -> &'static [&'static str] {
         match self {
-            Target::Docx => &["doc", "rtf"],
-            Target::Xlsx => &["xls"],
+            Target::Docx => &["doc", "rtf", "odt"],
+            Target::Xlsx => &["xls", "ods"],
             // .pps (slide show) and .pot (template) are PowerPoint binaries
-            Target::Pptx => &["ppt", "pps", "pot"],
+            Target::Pptx => &["ppt", "pps", "pot", "odp"],
             Target::Pdf | Target::Md => &["doc", "docx", "rtf", "ppt", "pptx", "pps", "pot"],
         }
     }
@@ -263,6 +264,78 @@ pub fn convert_one(ctx: &RunCtx, input: &InputFile) -> anyhow::Result<ConvertOut
     result
 }
 
+/// What a file is, for a note.
+fn what_it_is(format: &str) -> &'static str {
+    match format {
+        "doc" => "a Word 97-2003 document",
+        "docx" => "a Word document (.docx)",
+        "rtf" => "an RTF file",
+        "xls" => "an Excel 97-2003 workbook",
+        "xlsx" => "an Excel workbook (.xlsx)",
+        "ppt" => "a PowerPoint 97-2003 presentation",
+        "pptx" => "a PowerPoint presentation (.pptx)",
+        "pdf" => "a PDF",
+        "odt" => "an OpenDocument text (.odt)",
+        "ods" => "an OpenDocument spreadsheet (.ods)",
+        "odp" => "an OpenDocument presentation (.odp)",
+        _ => "a file",
+    }
+}
+
+/// The formats a target that converts one family takes, as
+/// `discover::format_of` names them: a Word 97-2003 document under any
+/// name — WPS Office names a `.wps` — and an OpenDocument text are
+/// documents, an `.ods` a workbook (Sprints/S49, S50), an `.odp` a deck
+/// (Sprints/S51).
+fn family(target: Target) -> &'static [&'static str] {
+    match target {
+        Target::Docx => &["doc", "rtf", "odt"],
+        Target::Xlsx => &["xls", "ods"],
+        Target::Pptx => &["ppt", "pps", "pot", "odp"],
+        Target::Pdf | Target::Md => &[],
+    }
+}
+
+/// Does a target that converts one family take the file? By what it is,
+/// and else by its name: what the bytes name nothing of this crate is
+/// still judged by its extension, and skipped with the message it always had.
+fn of_the_family(target: Target, format: &str, path: &std::path::Path) -> bool {
+    family(target).contains(&format) || target.accepts().contains(&crate::discover::ext_of(path).unwrap_or_default().as_str())
+}
+
+/// A file whose name lies about what it is (Sprints/S48): `format` is what
+/// its bytes say (`discover::format_of`). One that already is what the
+/// target makes is written as it is, byte for byte. For a target that
+/// converts one family, a file of another family is skipped with what it
+/// is, where the reader went by the name and failed the file or rebuilt
+/// it from its text. `None`: the file goes on as its name says.
+fn a_name_that_lies(ctx: &RunCtx, input: &InputFile, format: &str) -> anyhow::Result<Option<ConvertOutcome>> {
+    let named = crate::discover::ext_of(&input.path).unwrap_or_default();
+    if named == format || !crate::discover::FORMATS.contains(&format) {
+        return Ok(None);
+    }
+    let out = ctx.outputs.get(&input.path).cloned().context("internal: missing precomputed output path")?;
+    if format == ctx.target.ext() {
+        let bytes = std::fs::read(&input.path).with_context(|| format!("reading {}", input.path.display()))?;
+        write_out(&out, &bytes)?;
+        return Ok(Some(ConvertOutcome::Converted(out, Some(format!("copied as it is: {} named .{named}", what_it_is(format))))));
+    }
+    let what_the_target_makes = match ctx.target {
+        Target::Docx => "a Word document",
+        Target::Xlsx => "a workbook",
+        Target::Pptx => "a PowerPoint presentation",
+        // Every family is an input of these.
+        Target::Pdf | Target::Md => return Ok(None),
+    };
+    if family(ctx.target).contains(&format) {
+        return Ok(None);
+    }
+    Ok(Some(ConvertOutcome::Skipped(
+        out,
+        format!("{} is {}, not {what_the_target_makes}: this target makes .{} from .{}", input.path.display(), what_it_is(format), ctx.target.ext(), ctx.target.accepts().join(", .")),
+    )))
+}
+
 fn convert_to_output(ctx: &RunCtx, input: &InputFile) -> anyhow::Result<ConvertOutcome> {
     let out = ctx
         .outputs
@@ -292,21 +365,34 @@ fn convert_to_output(ctx: &RunCtx, input: &InputFile) -> anyhow::Result<ConvertO
         return convert_in_subprocess(ctx, input, &out, false, Some(vector_time_limit()));
     }
 
+    // What the file is, where its name says otherwise (Sprints/S48).
+    let format = crate::discover::format_of(&input.path)?;
+    if let Some(outcome) = a_name_that_lies(ctx, input, &format)? {
+        return Ok(outcome);
+    }
+
     match ctx.target {
         Target::Docx => {
-            if let Err(e) = to_docx::ensure_input_ext(&input.path, ctx.target.accepts(), ".doc") {
-                return Ok(ConvertOutcome::Skipped(out, e.to_string()));
+            if !of_the_family(ctx.target, &format, &input.path) {
+                if let Err(e) = to_docx::ensure_input_ext(&input.path, ctx.target.accepts()) {
+                    return Ok(ConvertOutcome::Skipped(out, e.to_string()));
+                }
             }
             // Word is read by wordcraft unless the bundled engine is asked
             // for by name. A file wordcraft refuses is salvaged by that
             // engine — the content without the formatting or the page —
             // and says so; accurate mode and a strict run fail it instead.
             if ctx.cfg.fast {
-                if crate::discover::ext_of(&input.path).as_deref() == Some("rtf") {
+                if format == "rtf" {
                     anyhow::bail!("the bundled engine does not make a .docx of an RTF file; without --fast-mode it converts");
                 }
-                to_docx::doc_to_docx(&input.path, &out, &ctx.cfg)?;
-                return Ok(ConvertOutcome::Converted(out, None));
+                // It takes a file by its name: a document under another
+                // name — a `.wps` — and an OpenDocument one are read by the
+                // engine that goes by the bytes.
+                if format == "doc" && ctx.target.accepts().contains(&crate::discover::ext_of(&input.path).unwrap_or_default().as_str()) {
+                    to_docx::doc_to_docx(&input.path, &out, &ctx.cfg)?;
+                    return Ok(ConvertOutcome::Converted(out, None));
+                }
             }
             match accurate::word::doc_to_docx(&input.path, &out, &ctx.cfg) {
                 Ok(report) => Ok(ConvertOutcome::Converted(out, Some(report.to_string()))),
@@ -318,15 +404,19 @@ fn convert_to_output(ctx: &RunCtx, input: &InputFile) -> anyhow::Result<ConvertO
             }
         }
         Target::Xlsx => {
-            if let Err(e) = to_docx::ensure_input_ext(&input.path, ctx.target.accepts(), ".xls") {
-                return Ok(ConvertOutcome::Skipped(out, e.to_string()));
+            if !of_the_family(ctx.target, &format, &input.path) {
+                if let Err(e) = to_docx::ensure_input_ext(&input.path, ctx.target.accepts()) {
+                    return Ok(ConvertOutcome::Skipped(out, e.to_string()));
+                }
             }
             // gridcraft keeps the formatting and, with what this crate puts
             // on its workbook, the objects (Sprints/S05). `--fast-mode` is
             // the bundled pair; without a flag they convert what gridcraft
             // refuses (Excel 5/95, a damaged compound file), and the note
             // says so.
-            if ctx.cfg.fast {
+            // An OpenDocument spreadsheet has no bundled engine: the one
+            // engine reads it (Sprints/S49).
+            if ctx.cfg.fast && format != "ods" {
                 return Ok(ConvertOutcome::Converted(out.clone(), Some(to_xlsx::xls_to_xlsx(&input.path, &out)?.to_string())));
             }
             match accurate::sheets::xls_to_xlsx(&input.path, &out) {
@@ -339,8 +429,10 @@ fn convert_to_output(ctx: &RunCtx, input: &InputFile) -> anyhow::Result<ConvertO
             }
         }
         Target::Pptx => {
-            if let Err(e) = to_docx::ensure_input_ext(&input.path, ctx.target.accepts(), ".ppt") {
-                return Ok(ConvertOutcome::Skipped(out, e.to_string()));
+            if !of_the_family(ctx.target, &format, &input.path) {
+                if let Err(e) = to_docx::ensure_input_ext(&input.path, ctx.target.accepts()) {
+                    return Ok(ConvertOutcome::Skipped(out, e.to_string()));
+                }
             }
             let report = if ctx.cfg.accurate {
                 accurate::deck::ppt_to_pptx(&input.path, &out, &ctx.cfg)?.to_string()
@@ -350,6 +442,11 @@ fn convert_to_output(ctx: &RunCtx, input: &InputFile) -> anyhow::Result<ConvertO
             Ok(ConvertOutcome::Converted(out, Some(report)))
         }
         Target::Pdf | Target::Md => {
+            // A PDF is no input of the Markdown target (README); said as
+            // what it is, where anydoc's message named a function of its own.
+            if ctx.target == Target::Md && format == "pdf" {
+                return Ok(ConvertOutcome::Skipped(out, format!("{} is a PDF: this target reads documents, workbooks and decks", input.path.display())));
+            }
             // Only the top-level process isolates big files; a child that
             // re-ran this path would fork itself recursively.
             let in_subprocess =
@@ -357,20 +454,21 @@ fn convert_to_output(ctx: &RunCtx, input: &InputFile) -> anyhow::Result<ConvertO
             // A workbook in IR mode is not sent to a child: it holds nothing
             // of the typesetter's, its task pool answers for its memory, and
             // its report is worth reading in the parent.
-            let streamed_sheets = ctx.cfg.ir && to_md::is_workbook(&crate::discover::ext_of(&input.path).unwrap_or_default());
+            let streamed_sheets = ctx.cfg.ir && to_md::is_workbook(&format);
             if input.size > big_file_bytes() && !in_subprocess && !streamed_sheets {
                 return convert_in_subprocess(ctx, input, &out, false, None);
             }
             // Deck inputs (.ppt/.pptx/.pps/.pot) become slide pages;
             // documents keep the doc/docx renderer.
-            let is_deck = matches!(
-                crate::discover::ext_of(&input.path).as_deref(),
-                Some("ppt") | Some("pptx") | Some("pps") | Some("pot")
-            );
-            let ext = crate::discover::ext_of(&input.path).unwrap_or_default();
-            let is_word = matches!(ext.as_str(), "doc" | "docx" | "rtf");
-            let is_sheets = to_md::is_workbook(&ext);
-            match (ctx.target, is_deck) {
+            let is_deck = matches!(format.as_str(), "ppt" | "pptx" | "pps" | "pot");
+            // An OpenDocument presentation has a reader of its own, and no
+            // typesetter's: without `--fast-mode` its slides are drawn
+            // (Sprints/S51); with it the file is typeset as a document.
+            let is_odp = format == "odp";
+            let is_deck = is_deck || is_odp;
+            let is_word = matches!(format.as_str(), "doc" | "docx" | "rtf" | "odt");
+            let is_sheets = to_md::is_workbook(&format);
+            match (ctx.target, is_deck && !is_odp) {
                 // A Word document keeps its pages, a workbook is printed as
                 // the application would print it — its paper, its page
                 // breaks, its cells as formatted — and a deck is rendered
@@ -391,11 +489,11 @@ fn convert_to_output(ctx: &RunCtx, input: &InputFile) -> anyhow::Result<ConvertO
                         ("the print engine", "typeset as a table, not printed as the sheet")
                     };
                     let typeset = |out: &std::path::Path| -> anyhow::Result<PathBuf> {
-                        if is_deck {
+                        if is_deck && !is_odp {
                             to_pdf_deck::deck_to_pdf(&input.path, out, &ctx.cfg, &to_pdf::TypstEnv::shared())?;
                             Ok(out.to_path_buf())
                         } else {
-                            typeset_pdf(&input.path, out)
+                            typeset_pdf(&input.path, out, &format)
                         }
                     };
                     let laid_out = if is_word {
@@ -425,17 +523,17 @@ fn convert_to_output(ctx: &RunCtx, input: &InputFile) -> anyhow::Result<ConvertO
                     let report = to_pdf_deck::deck_to_pdf(&input.path, &out, &ctx.cfg, &to_pdf::TypstEnv::shared())?.to_string();
                     Ok(ConvertOutcome::Converted(out, Some(report)))
                 }
-                (Target::Pdf, false) => Ok(ConvertOutcome::Converted(typeset_pdf(&input.path, &out)?, None)),
+                (Target::Pdf, false) => Ok(ConvertOutcome::Converted(typeset_pdf(&input.path, &out, &format)?, None)),
                 (Target::Md, _) => {
                     if ctx.cfg.ir {
-                        let report = to_md::to_markdown_via_ir(&input.path, &out, &ctx.media_root, &ctx.cfg)?;
+                        let report = to_md::to_markdown_via_ir(&input.path, &out, &ctx.media_root, &ctx.cfg, &format)?;
                         if let Some(stream) = report.stream() {
                             ctx.streamed.lock().unwrap_or_else(std::sync::PoisonError::into_inner).push((input.path.clone(), stream.clone()));
                         }
                         log::debug!("{}: {}", input.path.display(), report);
                         return Ok(ConvertOutcome::Converted(out, Some(report.to_string())));
                     }
-                    let n = to_md::to_markdown_with_media(&input.path, &out, &ctx.media_root)?;
+                    let n = to_md::to_markdown_with_media(&input.path, &out, &ctx.media_root, &format)?;
                     let note = (n > 0).then(|| format!("{n} media file(s)"));
                     Ok(ConvertOutcome::Converted(out, note))
                 }
@@ -632,9 +730,9 @@ fn convert_in_subprocess(
 
 /// A document typeset afresh by the in-process engine: the content on the
 /// template's page.
-fn typeset_pdf(input: &std::path::Path, out: &std::path::Path) -> anyhow::Result<PathBuf> {
+fn typeset_pdf(input: &std::path::Path, out: &std::path::Path, format: &str) -> anyhow::Result<PathBuf> {
     let bytes = std::fs::read(input).with_context(|| format!("reading {}", input.display()))?;
-    let doc = to_docx::parse_model(input, &bytes)?;
+    let doc = to_docx::parse_model(input, &bytes, format)?;
     let pdf = to_pdf::model_to_pdf(&doc, &to_pdf::TypstEnv::shared())?;
     write_out(out, &pdf)?;
     Ok(out.to_path_buf())

@@ -17,6 +17,10 @@ path = "src/main.rs"
 [dependencies]
 anydoc = "0.2.4"
 office_oxide = "0.1.17"
+# The compound files of Office 97-2003, opened for their directory: what a
+# file is, where its name says otherwise (Sprints/S48). anydoc reads them
+# with the same crate, from the whole file in memory; xxun from the disk.
+cfb = "0.14"
 
 # In-process typesetting engine for the PDF pipeline.
 typst = "0.15"
@@ -50,6 +54,7 @@ zip = { version = "9", default-features = false, features = ["deflate"] }
 # deckcraft-ppt and deckcraft-pdf at the commit below, with xxun's changes
 # (UPSTREAM.md and OURS.diff in each). They fill and draw deckcraft's model.
 xxun-ppt = { path = "crates/xxun-ppt", version = "0.19.0" }
+xxun-odp = { path = "crates/xxun-odp", version = "0.19.0" }
 xxun-deck-pdf = { path = "crates/xxun-deck-pdf", version = "0.19.0" }
 deckcraft-pptx = { git = "https://github.com/storytold/deckcraft", rev = "7fbdc085ebfd6ded43abd3d12a87377a7a0fa852" }
 deckcraft-model = { git = "https://github.com/storytold/deckcraft", rev = "7fbdc085ebfd6ded43abd3d12a87377a7a0fa852" }
@@ -67,6 +72,11 @@ wordcraft-docx = { git = "https://github.com/storytold/wordcraft", rev = "bf2be3
 # xxun's RTF reader: a fork of craft-rtf (crates/xxun-rtf/UPSTREAM.md). xxun
 # calls it, then wordcraft-docx for the step from the shared model.
 xxun-rtf = { path = "crates/xxun-rtf", version = "0.1.0", features = ["doc"] }
+# OpenDocument Text: read into the model the RTF reader fills, at the
+# revision `xxun-rtf` is from, so that it is one model (Sprints/S50). The
+# crate itself was already in the tree through the workbook engine's ODS
+# reader, at another revision and without this feature.
+craft-odf = { git = "https://github.com/storytold/craft-libs", rev = "b436ae992591173ce53fdb1314421ba2d8897e49", features = ["text"] }
 # Its layout and PDF export, for Word documents under `pdf --accurate-mode`.
 wordcraft-pdf = { git = "https://github.com/storytold/wordcraft", rev = "bf2be3cad86d6c6a72d604676ab6ff3f0aa9478d" }
 wordcraft-layout = { git = "https://github.com/storytold/wordcraft", rev = "bf2be3cad86d6c6a72d604676ab6ff3f0aa9478d" }
@@ -139,5 +149,5 @@ codegen-units = 1
 #   cargo test --release -p xxun-typst-pdf
 # (`cargo build` and `cargo test` without -p are the xxun package alone.)
 [workspace]
-members = [".", "crates/xxun-fonts", "crates/xxun-docbin", "crates/xxun-rtf", "crates/xxun-ppt", "crates/xxun-deck-pdf", "crates/xxun-sheet-pdf", "crates/xxun-typst-pdf"]
+members = [".", "crates/xxun-fonts", "crates/xxun-docbin", "crates/xxun-rtf", "crates/xxun-ppt", "crates/xxun-odp", "crates/xxun-deck-pdf", "crates/xxun-sheet-pdf", "crates/xxun-typst-pdf"]
 default-members = ["."]

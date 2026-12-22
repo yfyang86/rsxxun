@@ -164,11 +164,32 @@ pub(crate) fn is_rtf(bytes: &[u8]) -> bool {
     bytes.trim_ascii_start().starts_with(br"{\rtf")
 }
 
+/// Whether a file is an OpenDocument Text package: a ZIP whose `mimetype`
+/// says so. The package's own name for what it holds, where a reader that
+/// went by the file's name found nothing (Sprints/S50).
+pub(crate) fn is_odt(bytes: &[u8]) -> bool {
+    use std::io::Read;
+    const TEXT: &[u8] = b"application/vnd.oasis.opendocument.text";
+    let Ok(mut zip) = zip::ZipArchive::new(std::io::Cursor::new(bytes)) else { return false };
+    let Ok(mut entry) = zip.by_name("mimetype") else { return false };
+    let mut said = Vec::new();
+    entry.read_to_end(&mut said).is_ok() && said == TEXT
+}
+
 /// Read a Word 97-2003 (or 6.0/95) document, with the run's code page for
 /// text it does not label. The reader takes the hint from its thread and
 /// leaves its decision there: wordcraft, between the two, has no argument
 /// for either.
 fn read_doc(input: &Path, bytes: &[u8]) -> anyhow::Result<Document> {
+    if is_odt(bytes) {
+        // The same step the RTF reader takes: storytold's ODT reader fills
+        // the shared model, wordcraft's bridge makes its document of it.
+        if craft_odf::text::is_encrypted(bytes) {
+            anyhow::bail!("reading {}: the OpenDocument document is password-protected", input.display());
+        }
+        let shared = craft_odf::text::import(bytes).map_err(|error| anyhow::anyhow!("reading {}: {error}", input.display()))?;
+        return wordcraft_docx::from_shared_model(shared).map_err(|error| anyhow::anyhow!("reading {}: {error}", input.display()));
+    }
     if is_rtf(bytes) {
         // xxun's reader, then wordcraft's own step from the shared model to
         // its document: what its RTF importer does, with the reader xxun owns.
@@ -191,9 +212,10 @@ fn read_doc(input: &Path, bytes: &[u8]) -> anyhow::Result<Document> {
 }
 
 /// Read a Word document by its content: a compound file is Word 97-2003,
-/// anything else a DOCX package.
+/// an OpenDocument package is read by its own reader, anything else is a
+/// DOCX package.
 pub(crate) fn read_word(input: &Path, bytes: &[u8]) -> anyhow::Result<Document> {
-    let mut doc = if bytes.starts_with(b"\xD0\xCF\x11\xE0\xA1\xB1\x1A\xE1") || is_rtf(bytes) {
+    let mut doc = if bytes.starts_with(b"\xD0\xCF\x11\xE0\xA1\xB1\x1A\xE1") || is_rtf(bytes) || is_odt(bytes) {
         read_doc(input, bytes)?
     } else {
         wordcraft_docx::read(bytes).with_context(|| format!("reading {}", input.display()))?

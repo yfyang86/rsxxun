@@ -9,7 +9,9 @@ Batch conversion of legacy and modern Office documents — **doc→docx,
 xls→xlsx, ppt→pptx, doc/docx/xls/ppt/pptx→pdf, doc/docx/ppt/pptx→markdown(+media)**
 — in pure Rust. No LibreOffice, no Java, no OCR, no LLM. Converted
 documents keep their pictures byte for byte. Spreadsheets and decks go to
-Markdown too, with `md --ir-mode`.
+Markdown too, with `md --ir-mode`. Experimental: the files WPS Office
+names its own way (`.wps`, `.et`, `.dps`) and OpenDocument ones (`.odt`,
+`.ods`, `.odp`) convert too.
 
 Named after 许逊 (Xu Xun, 239–374) — the Daoist patriarch 许旌阳, one of the Four Great Celestial Masters (道教四大天师之一), remembered for the legend of 点石成金; "un" for
 unstructured data.
@@ -62,14 +64,14 @@ the run. What each choice gives, and when to use it:
 | `pdf` of documents (default) | `.doc` and `.docx` laid out by wordcraft as the document is: each section's page size, orientation, margins and columns, headers and footers with their page numbers, fonts, sizes and colours as set, tables on their grid, the contents with their leaders — and text that can be selected. The final text: hidden text and tracked deletions are left out, as Word prints. Line breaks follow the fonts of the machine, and the file's note names the fonts it lacks and what each was drawn in. Chinese, Japanese and Korean text is set in a CJK font of the machine: the font the document names when installed, else a face of the same script and kind (`宋体` in a Song or Hei face, `ＭＳ ゴシック` in a Japanese gothic), chosen by the script the document is written in. A file wordcraft refuses is typeset instead, and says so A font the machine lacks is drawn in a stand-in, and where xxun knows the font's metrics — every font Office ships: Cambria, Verdana, Tahoma, Georgia, Consolas, Aptos, 宋体, 黑体, 微软雅黑, ＭＳ 明朝, 맑은 고딕 and some two hundred more — the text is laid out in those metrics, so lines break and pages end where the document's own font would put them; the note says which (`Cambria (drawn in Caladea at Cambria's widths)`) | The default for Word: a contract, a filing, a report to print |
 | `pdf --fast-mode` (documents) | Typeset afresh by the in-process engine, on A4 with the template's fonts and margins, whatever the document's sections say. Hidden text and tracked deletions are printed. About three times the throughput on one-page documents; slower than the default on very long ones | A printable copy of very many documents, where the exact page does not matter |
 | `pdf --accurate-mode` (documents) | The same file as the default for every document wordcraft reads; one it refuses fails | Every page must be the document's or the run must stop |
-| `pdf` of workbooks (default) | Printed as the application would print: each visible sheet on its own paper and orientation, cells with their widths, fills, borders and number formats, merged cells, pages broken where the page setup breaks them, headers and footers; fast and light (20,000 rows in a second). A row the file gives no height — a workbook written by a program — is fitted to its tallest font and its wrapped text, as the application does on opening it (the note counts them); no row is taller than Excel's 409.5 pt, and a wrapped text taller than its cell shows its first lines. Text is measured and drawn in a face with the metrics of the workbook's own font, embedded in the file — the font itself when the machine has it, else Carlito for Calibri, Liberation Sans for Arial, and so on — so numbers fit the columns they fit in the application; Chinese, Japanese, Korean, Cyrillic and Greek text is drawn with glyphs embedded from a font of the machine. The text shows in any reader and can be copied and extracted. The note names a font with no such face on the machine, and counts characters no font has. Charts of an `.xls` are not printed. At most 2,000 pages A workbook the print engine refuses (Excel 5/95, a damaged file) is typeset as a table instead, and its note says `salvaged` | The sheet must look like the sheet, in Latin or CJK; the default |
+| `pdf` of workbooks (default) | Printed as the application would print: each visible sheet on its own paper and orientation, cells with their widths, fills, borders and number formats, merged cells, pages broken where the page setup breaks them, headers and footers; fast and light (20,000 rows in a second). A row the file gives no height — a workbook written by a program — is fitted to its tallest font and its wrapped text, as the application does on opening it (the note counts them); no row is taller than Excel's 409.5 pt, and a wrapped text taller than its cell shows its first lines. A text that is not wrapped runs over the empty cells to its right and is printed up to the paper's edge, as Excel prints it; the note counts the cells whose text is past the edge (a sheet that prints its gridlines or its column letters, is centred on the page, or has a print area keeps its page, and the note says so too). A formula without a stored result — what a workbook written by a program has — is calculated before the sheet is laid out; a stored result is printed as stored, and the note counts what was calculated. Text is measured and drawn in a face with the metrics of the workbook's own font, embedded in the file — the font itself when the machine has it, else Carlito for Calibri, Liberation Sans for Arial, and so on — so numbers fit the columns they fit in the application; Chinese, Japanese, Korean, Cyrillic and Greek text is drawn with glyphs embedded from a font of the machine. The text shows in any reader and can be copied and extracted. The note names a font with no such face on the machine, and counts characters no font has. Charts of an `.xls` are not printed. At most 2,000 pages A workbook the print engine refuses (Excel 5/95, a damaged file) is typeset as a table instead, and its note says `salvaged` | The sheet must look like the sheet, in Latin or CJK; the default |
 | `pdf --fast-mode` (workbooks) | Each sheet typeset as one long table on A4: the values, with every font embedded. No column widths, fills, number formats or page setup, and a large sheet is typeset in one piece — 20,000 rows take gigabytes and ten times as long. The default up to 0.5.0 | Every value in full where the printed sheet would clip it or print `####`; reproducing an earlier result |
 | `pdf --accurate-mode` (workbooks) | The same file as the default for every workbook gridcraft reads; one it refuses fails with its reason | Every page must be the sheet's or the run must stop |
 | `pdf` of decks (default) | Rendered as in PowerPoint: one page per slide at the slide's size, a picture under a layer of selectable text, at `--pdf-dpi` (150 by default, about 0.4 MB a page — some fifteen times the typeset PDF). Hidden slides are skipped; notes are never rendered. A deck the slide engine refuses (PowerPoint 95, a damaged file) is typeset instead and its note says `salvaged` | The deck must look as it does on screen; the default |
 | `pdf --fast-mode` (decks) | Content-level pages: one per visible slide, the content flowing; a long slide continues on the next page. Small, sharp at any zoom, ten times faster. The default up to 0.5.0 | Small files where the text and its order matter more than the look |
 | `pdf --accurate-mode` (decks) | The same file as the default for every deck deckcraft reads; one it refuses fails with its reason | Every page must be the slide or the run must stop |
 | `md` (default) | One reader for every format: text, headings, lists, tables and media. Word loses section numbers and some table structure; a workbook shows values without formulas; a deck is a list of its text with no slide boundary | A quick look at a file, or when this output is the one already in use |
-| `md --ir-mode` | The Markdown derived from one common IR, with the IR written beside it as JSON. Word — `.doc` and `.docx` alike, each by the reader `docx` and `pdf` use — keeps section numbers, list labels, merged table cells, comments, footnotes and the anchors of a table of contents; a workbook keeps every row with each cell's address and its formula; a deck keeps each slide as a section with its picture, its shapes in reading order and its speaker notes apart. A file the reader cannot open falls back to the default reader | The best practice for text read by a program: retrieval, LLM and agent corpora, data extraction. Whatever must keep its structure |
+| `md --ir-mode` | The Markdown derived from one common IR, with the IR written beside it as JSON. Word — `.doc` and `.docx` alike, each by the reader `docx` and `pdf` use — keeps section numbers, list labels, merged table cells, comments, footnotes and the anchors of a table of contents; a workbook keeps every row with each cell's address and its formula, and shows the result of a formula the file stores none for, calculated (a stored result is shown as stored); a deck keeps each slide as a section with its picture, its shapes in reading order and its speaker notes apart. A file the reader cannot open falls back to the default reader | The best practice for text read by a program: retrieval, LLM and agent corpora, data extraction. Whatever must keep its structure |
 
 Options that change what the Markdown holds (`md --ir-mode`):
 
@@ -246,9 +248,49 @@ code page** that come out as rows of accented letters (`ÖÐÎÄ`): give
 option does, how to tell a file needs it and the names it takes are in
 [docs/encodings.md](docs/encodings.md).
 
-A directory walk takes `.doc`, `.docx`, `.rtf`, `.xls`, `.ppt`, `.pptx`, `.pps`
-and `.pot` — under `pdf` too, where an `.xls` becomes a PDF of its sheets; under `--ir-mode` it takes the other workbooks too (`.xlsx`,
+A directory walk takes `.doc`, `.docx`, `.rtf`, `.xls`, `.ppt`, `.pptx`, `.pps`,
+`.pot`, the files WPS Office names its own way (`.wps`, `.et`, `.dps`),
+`.ods`, `.odt` and `.odp` — under `pdf` too, where an `.xls` becomes a PDF of its sheets; under `--ir-mode` it takes the other workbooks too (`.xlsx`,
 `.xlsm`, `.xlsb`, `.ods`), and any workbook given by name is read.
+
+A file is read by what its bytes are, not only by its name. One that
+already is what the target makes — a `.docx` saved as `.doc`, a `.pptx`
+as `.ppt`, a PDF as `.docx` — is written as it is, byte for byte, and the
+note says `copied as it is`. For a target that converts one family, a file
+of another family under that family's name is skipped with what it is
+(`… is a PowerPoint presentation (.pptx), not a Word document`). A `.docx`
+saved as `.ppt` prints its page; `md` gives what the file's true name
+would give. A PDF is not an input of `md`: given one, the file is skipped
+and said to be a PDF.
+
+**WPS Office files (experimental).** WPS Writer, Spreadsheets and
+Presentation save in the Office 97-2003 formats under names of their own:
+`.wps`, `.et`, `.dps`. Each target takes them for what they are, as it takes
+a `.doc`, an `.xls` or a `.ppt`: `xxun docx a.wps`, `xxun xlsx a.et`,
+`xxun pptx a.dps`, and `pdf` and `md` on all three. What WPS keeps in
+streams of its own (`WpsCustomData`, `ETExtData`) is not read.
+
+**OpenDocument spreadsheets (experimental).** `xxun xlsx a.ods` and
+`xxun pdf a.ods` read the data: every sheet, its values with their types, its
+merged cells. A formula is written as the result the file stores (one it
+stores no result for shows a line saying so), fonts, fills, borders, pictures
+and charts are left out, and a number format is kept only for a date, a time,
+a percentage or a currency — a date prints as its serial number where the
+column is too narrow. The note says so.
+
+**OpenDocument text (experimental).** `xxun docx a.odt` and `xxun pdf a.odt`
+read the document as Word is read — its styles, lists, tables and pictures,
+laid out by wordcraft on the document's own page — and write what a `.doc`
+gives. In `--fast-mode` the PDF is typeset, as a Word document's is.
+
+**OpenDocument presentations (experimental).** `xxun pptx a.odp` and
+`xxun pdf a.odp` read the slides as they are drawn — each page a slide of
+the page's own size, with its text boxes, pictures, shapes, groups, tables
+and speaker notes — and write what a `.ppt` gives; a hidden page is not
+printed. The reading is at the content level: what a master page draws
+behind a slide, animations, transitions, charts and gradients are not
+carried, and the note says so. In `--fast-mode` the PDF is typeset, as a
+document's is.
 
 ## Fidelity
 

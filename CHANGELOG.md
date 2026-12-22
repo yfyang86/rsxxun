@@ -9,6 +9,35 @@ change is here.
 ## [Unreleased]
 
 ### Fixed
+- **A long text in the last column of a sheet was cut at the column's
+  edge.** Excel lets a text that is not wrapped run over the empty cells
+  to its right, and prints it up to the paper's edge. The print engine
+  ends a page at the last column that holds a cell and clips there, so a
+  sheet of one column of sentences showed eleven characters of each. The
+  page now takes the empty columns up to the paper's edge, and the note
+  counts the cells whose text is past it. A merged title over empty
+  columns is printed whole. Not widened: a sheet that prints its
+  gridlines or its column letters, is centred on the page, or has a
+  print area (S48).
+- **A formula without a stored result printed nothing** — on the page,
+  and empty in the IR's Markdown. Excel stores each result beside its
+  formula; a workbook written by a program has none, and the applications
+  calculate them on opening. The results are now calculated with the
+  workbook engine's calculator before the sheet is laid out or the IR is
+  made: a stored result stays as stored, an error is a result (`#DIV/0!`),
+  and the note counts what was calculated. Not calculated, and counted:
+  a result wider than one cell, a circle, and what is past the
+  calculator's budget. The plain `md` target reads with another reader
+  and still shows an empty cell (S48).
+- **A file whose extension lies was refused, failed or rebuilt from its
+  text.** A `.docx` saved as `.doc` — common in the wild — came back as
+  text without its formatting (`salvaged`); a `.pptx` as `.ppt` lost its
+  layout; a `.docx` as `.pdf` was refused; `md` read a `.doc` or a `.ppt`
+  by the name alone. A file is now read by what its bytes are (the stream
+  names of a compound file, the content types of a package). One that
+  already is what the target makes is written as it is, byte for byte;
+  one of another family under a target's name is skipped with what it is
+  (S48).
 - **Two inputs with one name, both converted in a child process, lost
   one output without a word.** `case05.ppt` beside `case05.pptx`, both
   over 16 MB: the run said "2 done" and wrote one file. The child names
@@ -19,7 +48,36 @@ change is here.
   the release comparison (S47): which output survived depended on
   which child ended first.
 
-### Added
+### Added (experimental)
+- **WPS Office files convert.** WPS Writer, Spreadsheets and Presentation
+  save in the Office 97-2003 formats under names of their own — `.wps`,
+  `.et`, `.dps` — and each target now takes them for what they are, as it
+  takes a `.doc`, an `.xls` or a `.ppt`: `docx`, `xlsx`, `pptx`, `pdf` and
+  `md`, in every mode. They were skipped as files of a kind the target
+  does not read (`… is not a doc file`). A directory walk collects them.
+  What WPS keeps in streams of its own is not read (S49).
+- **An OpenDocument spreadsheet is a workbook.** `xxun xlsx a.ods` and
+  `xxun pdf a.ods` read its sheets, cells with their values and types,
+  merged cells and number formats, where `xlsx` skipped the file and `pdf`
+  typeset it as a table. A formula is written as the result the file
+  stores; fonts, fills, borders, pictures and charts are left out, and the
+  note says so (S49).
+- **An OpenDocument text is a document.** `xxun docx a.odt` writes the
+  `.docx` wordcraft writes of a `.doc`, where it skipped the file; `xxun
+  pdf a.odt` is laid out on the document's own page by wordcraft, where it
+  was typeset on A4 from a flat model. The reader is storytold's
+  `craft-odf` at the revision the RTF reader's model comes from, now a
+  dependency with its `text` feature. `md` reads it as before (S50).
+- **An OpenDocument presentation is a deck.** `xxun pptx a.odp` writes a
+  slide per page with its text boxes, pictures (the bytes as the package
+  holds them), shapes, groups, tables and speaker notes, where it skipped
+  the file; `xxun pdf a.odp` draws one page per slide that is not hidden,
+  at the page's own size, where it typeset the file as one A4 page — and
+  failed on some. The reader is xxun's own (`crates/xxun-odp`), and it
+  reads at the content level: what a master page draws behind a slide,
+  animations, transitions, charts and gradients are not carried, and the
+  note says so. `md` reads it as before; with `--fast-mode` the PDF is
+  typeset, as it was (S51).
 - **xxun can be released to crates.io.** `tools/crates_release.py`
   writes the release as a second workspace in which every git
   dependency is a crate named `xxun-…` (upstream's source untouched),
@@ -30,6 +88,18 @@ change is here.
   `pin-project-lite` 0.2.19).
 
 ### Changed
+- The IR's value of a formula cell the file stores no result for is the
+  calculated one; it was empty, and the Markdown showed the formula in
+  brackets. The formula is still there, beside the result (S48).
+- A legacy deck named as a workbook (`deck.xlsx`) is read as the deck it
+  is under `md --ir-mode`; it was refused as a workbook that could not be
+  read (S48).
+- `md` skips a PDF and says it is one. It failed with a message about a
+  function of the parser's (S48).
+- `cfb` is a dependency of xxun's own, as `ttf-parser` is: it was already
+  in the tree through anydoc. anydoc reads a whole compound file into
+  memory to tell what it is; xxun opens it from the file's first megabyte
+  (S48).
 - **There is no `vendor/` directory.** The six upstream crates xxun
   carries with changes of its own are crates of xxun's workspace, under
   `crates/`: `xxun-docbin`, `xxun-rtf`, `xxun-ppt`, `xxun-deck-pdf`,
