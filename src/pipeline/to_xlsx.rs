@@ -143,7 +143,7 @@ fn rxls_engine(mut wb: rxls::Workbook, bytes: &[u8], out: &Path) -> anyhow::Resu
 
 fn oxide_engine(input: &Path, out: &Path) -> anyhow::Result<XlsxReport> {
     let mut report = XlsxReport { engine: "office_oxide", ..Default::default() };
-    let doc = office_oxide::Document::open(input)
+    let doc = super::to_docx::open_bundled(input, None)
         .with_context(|| format!("opening {}", input.display()))?;
     if let Some(xls) = doc.as_xls() {
         report.sheets = xls.sheets.len();

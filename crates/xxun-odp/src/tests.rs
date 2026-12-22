@@ -6,7 +6,7 @@ use deckcraft_model::text::{Bullet, RunKind};
 use super::*;
 
 /// The namespaces of the small documents the tests write.
-const NS: &str = "xmlns:office=\"urn:oasis:names:tc:opendocument:xmlns:office:1.0\" xmlns:draw=\"urn:oasis:names:tc:opendocument:xmlns:drawing:1.0\" xmlns:svg=\"urn:oasis:names:tc:opendocument:xmlns:svg-compatible:1.0\" xmlns:xlink=\"http://www.w3.org/1999/xlink\" xmlns:text=\"urn:oasis:names:tc:opendocument:xmlns:text:1.0\" xmlns:style=\"urn:oasis:names:tc:opendocument:xmlns:style:1.0\"";
+const NS: &str = "xmlns:office=\"urn:oasis:names:tc:opendocument:xmlns:office:1.0\" xmlns:draw=\"urn:oasis:names:tc:opendocument:xmlns:drawing:1.0\" xmlns:svg=\"urn:oasis:names:tc:opendocument:xmlns:svg-compatible:1.0\" xmlns:xlink=\"http://www.w3.org/1999/xlink\" xmlns:text=\"urn:oasis:names:tc:opendocument:xmlns:text:1.0\" xmlns:style=\"urn:oasis:names:tc:opendocument:xmlns:style:1.0\" xmlns:fo=\"urn:oasis:names:tc:opendocument:xmlns:xsl-fo-compatible:1.0\" xmlns:table=\"urn:oasis:names:tc:opendocument:xmlns:table:1.0\" xmlns:presentation=\"urn:oasis:names:tc:opendocument:xmlns:presentation:1.0\"";
 const MANIFEST_NS: &str = "xmlns:manifest=\"urn:oasis:names:tc:opendocument:xmlns:manifest:1.0\"";
 
 fn fixture() -> Vec<u8> {
@@ -126,4 +126,67 @@ fn what_is_left_out_is_said() {
             "1 picture(s) not held in the package or of a format not carried, left empty",
         ]
     );
+}
+
+/// Text nested deeper than the reader follows is read flat, and a row
+/// that names more cells than a table is given is read up to them: a small
+/// file must not take the stack or the memory of the run.
+#[test]
+fn a_file_that_nests_or_repeats_without_end_is_read_within_bounds() {
+    let spans = |n: usize| deck(&format!("<draw:frame svg:width=\"4cm\" svg:height=\"1cm\"><draw:text-box><text:p>{}kept{}</text:p></draw:text-box></draw:frame>", "<text:span>".repeat(n), "</text:span>".repeat(n)), "");
+    // Deeper than the text is followed: read flat, kept.
+    let (pres, _) = import(&spans(200)).unwrap();
+    assert_eq!(texts(pres.slides[0].shapes[0].text.as_ref().unwrap()), ["kept"]);
+    // Deeper than any document: refused before the parser's stack is spent.
+    assert!(matches!(import(&spans(200_000)), Err(OdpError::Damaged(why)) if why.contains("nested deeper")));
+    assert_eq!(nesting("<a x='>'><!-- <b> --><b/><c><d></d></c></a>"), 3);
+
+    let cells = "<table:table-cell table:number-columns-repeated=\"1000\"/>".repeat(2000);
+    let table = format!("<draw:frame svg:width=\"4cm\" svg:height=\"1cm\"><table:table><table:table-column table:number-columns-repeated=\"3\"/><table:table-row table:number-rows-repeated=\"1000\">{cells}</table:table-row></table:table></draw:frame>");
+    let (pres, _) = import(&deck(&table, "")).unwrap();
+    let ShapeKind::Table(table) = &pres.slides[0].shapes[0].kind else { panic!("a table") };
+    assert_eq!((table.rows.len(), table.cols.len()), (1000, 3));
+}
+
+/// LibreOffice writes a shape turned 30 degrees clockwise about its centre
+/// as a counter-clockwise turn about its corner and a move: the shape lies
+/// where it lay, turned the way it was.
+#[test]
+fn a_turned_shape_lies_where_it_lay() {
+    let page = deck(r#"<draw:custom-shape svg:width="10.16cm" svg:height="2.54cm" draw:transform="rotate (-0.523598775598299) translate (6.396cm 0.17cm)"/>"#, "");
+    let (pres, _) = import(&page).unwrap();
+    let x = pres.slides[0].shapes[0].xfrm.unwrap();
+    let cm = 72.0 / 2.54;
+    assert!((x.rot - 30.0).abs() < 0.01, "{x:?}");
+    assert!((x.x - 5.08 * cm).abs() < 0.1 && (x.y - 2.54 * cm).abs() < 0.1, "{x:?}");
+}
+
+/// A shape's style says its text's size, colour and weight — its own, then
+/// the style above it — before the default of every shape does.
+#[test]
+fn a_shape_s_style_is_its_text_s() {
+    let styles = format!("<office:document-styles {NS}><office:styles><style:default-style style:family=\"graphic\"><style:text-properties fo:font-size=\"24pt\"/></style:default-style><style:style style:name=\"standard\" style:family=\"graphic\"><style:text-properties fo:font-size=\"18pt\" fo:color=\"#ffffff\"/></style:style></office:styles></office:document-styles>");
+    let content = format!("<office:document-content {NS}><office:automatic-styles><style:style style:name=\"gr1\" style:family=\"graphic\" style:parent-style-name=\"standard\"><style:text-properties fo:font-size=\"12pt\" fo:font-weight=\"bold\"/></style:style><style:style style:name=\"gr2\" style:family=\"graphic\" style:parent-style-name=\"standard\"/></office:automatic-styles><office:body><office:presentation><draw:page><draw:custom-shape draw:style-name=\"gr1\" svg:width=\"8cm\" svg:height=\"2cm\"><text:p>own</text:p></draw:custom-shape><draw:custom-shape draw:style-name=\"gr2\" svg:width=\"8cm\" svg:height=\"2cm\"><text:p>above</text:p></draw:custom-shape><draw:custom-shape svg:width=\"8cm\" svg:height=\"2cm\"><text:p>default</text:p></draw:custom-shape></draw:page></office:presentation></office:body></office:document-content>");
+    let (pres, _) = import(&package(&[("content.xml", &content), ("styles.xml", &styles)])).unwrap();
+    let run = |i: usize| pres.slides[0].shapes[i].text.as_ref().unwrap().paragraphs[0].runs[0].props.clone();
+    assert_eq!((run(0).size, run(0).bold, run(0).fill.is_some()), (Some(12.0), Some(true), true));
+    assert_eq!((run(1).size, run(1).bold, run(1).fill.is_some()), (Some(18.0), None, true));
+    assert_eq!((run(2).size, run(2).fill.is_some()), (Some(24.0), false));
+}
+
+/// A frame that holds one picture in two formats shows the one the
+/// reader carries; a chart whose preview it cannot draw is an object left
+/// empty, not a picture.
+#[test]
+fn a_frame_s_second_picture_is_taken_where_the_first_is_not_carried() {
+    let png: &[u8] = b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR";
+    let content = format!("<office:document-content {NS}><office:body><office:presentation><draw:page><draw:frame svg:width=\"4cm\" svg:height=\"4cm\"><draw:image xlink:href=\"Pictures/a.svg\"/><draw:image xlink:href=\"Pictures/a.png\"/></draw:frame><draw:frame svg:width=\"4cm\" svg:height=\"4cm\"><draw:object xlink:href=\"./Object 1\"/><draw:image xlink:href=\"./ObjectReplacements/Object 1\"/></draw:frame></draw:page></office:presentation></office:body></office:document-content>");
+    let mut zip = zip::ZipWriter::new(std::io::Cursor::new(Vec::new()));
+    for (name, data) in [("mimetype", PRESENTATION_MIME), ("content.xml", content.as_bytes()), ("Pictures/a.svg", b"<svg xmlns=\"http://www.w3.org/2000/svg\"/>".as_slice()), ("Pictures/a.png", png), ("ObjectReplacements/Object 1", b"VCLMTF\x01\0 a preview".as_slice())] {
+        zip.start_file(name, zip::write::SimpleFileOptions::default().compression_method(zip::CompressionMethod::Stored)).unwrap();
+        zip.write_all(data).unwrap();
+    }
+    let (pres, notes) = import(&zip.finish().unwrap().into_inner()).unwrap();
+    assert!(matches!(pres.slides[0].shapes[0].kind, ShapeKind::Picture { .. }), "the PNG is shown");
+    assert_eq!(&notes[1..], &["1 embedded object(s) (chart, formula, OLE) and media left empty"]);
 }

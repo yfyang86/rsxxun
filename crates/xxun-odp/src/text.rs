@@ -8,6 +8,10 @@ use roxmltree::Node;
 use super::styles::{self, Props, at, is, length, percent};
 use super::{Reader, MAX_TEXT};
 
+/// How deep text is followed into the elements that hold it: a file nested
+/// further is read flat from there, its text kept.
+const MAX_NESTING: usize = 64;
+
 /// What a frame gives its paragraphs before they say anything of their own.
 #[derive(Clone, Default)]
 pub struct TextCtx {
@@ -29,11 +33,14 @@ impl Reader {
     pub fn paragraphs(&mut self, holder: Node, ctx: &TextCtx) -> TextBody {
         let mut ctx = ctx.clone();
         let mut out = Vec::new();
-        self.paragraphs_in(holder, 0, &mut ctx, &mut out);
+        self.paragraphs_in(holder, 0, 0, &mut ctx, &mut out);
         TextBody { paragraphs: out, ..Default::default() }
     }
 
-    fn paragraphs_in(&mut self, node: Node, depth: usize, ctx: &mut TextCtx, out: &mut Vec<Paragraph>) {
+    fn paragraphs_in(&mut self, node: Node, depth: usize, nested: usize, ctx: &mut TextCtx, out: &mut Vec<Paragraph>) {
+        if nested > MAX_NESTING {
+            return;
+        }
         for child in node.children() {
             if is(child, "text:list") {
                 // A list of no style of its own goes on in the one around it.
@@ -42,11 +49,11 @@ impl Reader {
                 if depth < 16 {
                     let own = at(child, "text:style-name").filter(|_| items).map(str::to_string);
                     ctx.lists.push(own.or_else(|| ctx.lists.last().cloned().flatten()).filter(|_| items));
-                    self.paragraphs_in(child, depth + usize::from(items), ctx, out);
+                    self.paragraphs_in(child, depth + usize::from(items), nested + 1, ctx, out);
                     ctx.lists.pop();
                 }
             } else if is(child, "text:list-item") || is(child, "text:list-header") || is(child, "text:section") || is(child, "draw:text-box") {
-                self.paragraphs_in(child, depth, ctx, out);
+                self.paragraphs_in(child, depth, nested + 1, ctx, out);
             } else if is(child, "text:p") || is(child, "text:h") {
                 out.push(self.paragraph(child, depth, ctx));
             }
@@ -74,7 +81,7 @@ impl Reader {
         run.inherit(&ctx.run);
         run.inherit(&run_props(&list, &self.st));
         let mut runs = Vec::new();
-        self.inline_children(p, run, &mut runs);
+        self.inline_children(p, run, 0, &mut runs);
 
         let mut props = para_props(&style);
         if listed && !runs.is_empty() {
@@ -84,17 +91,24 @@ impl Reader {
     }
 
     /// The text `node`'s children hold: their text, spans, breaks and spaces.
-    fn inline_children(&mut self, node: Node, run: RunProps, out: &mut Vec<Run>) {
+    fn inline_children(&mut self, node: Node, run: RunProps, nested: usize, out: &mut Vec<Run>) {
+        if nested > MAX_NESTING {
+            // Nested past what is followed: the text below, as its holder says it.
+            for text in node.descendants().filter(Node::is_text) {
+                self.push_text(text.text().unwrap_or_default(), run.clone(), out);
+            }
+            return;
+        }
         for child in node.children() {
             if child.is_text() {
                 self.push_text(child.text().unwrap_or_default(), run.clone(), out);
             } else if child.is_element() {
-                self.inline_element(child, run.clone(), out);
+                self.inline_element(child, run.clone(), nested, out);
             }
         }
     }
 
-    fn inline_element(&mut self, child: Node, run: RunProps, out: &mut Vec<Run>) {
+    fn inline_element(&mut self, child: Node, run: RunProps, nested: usize, out: &mut Vec<Run>) {
         let mut run = run;
         if is(child, "text:span") {
             let mut over = run_props(&self.st.resolve(at(child, "text:style-name"), styles::Family::Text), &self.st);
@@ -119,7 +133,7 @@ impl Reader {
             // A picture inside a paragraph: drawn by nobody; its text, if any, is kept.
             return;
         }
-        self.inline_children(child, run, out);
+        self.inline_children(child, run, nested + 1, out);
     }
 
     fn push_text(&mut self, text: &str, run: RunProps, out: &mut Vec<Run>) {

@@ -101,7 +101,11 @@ impl Reader {
                 let height = style.get("style:row-height").or_else(|| style.get("style:min-row-height")).and_then(length).unwrap_or(0.0);
                 let mut cells = Vec::new();
                 for cell in child.children().filter(|c| c.is_element()) {
-                    let n = at(cell, "table:number-columns-repeated").and_then(|v| v.parse::<usize>().ok()).unwrap_or(1).min(1000);
+                    // A row is read up to the columns a table is given.
+                    if cells.len() >= 1000 {
+                        break;
+                    }
+                    let n = at(cell, "table:number-columns-repeated").and_then(|v| v.parse::<usize>().ok()).unwrap_or(1).min(1000 - cells.len());
                     let one = if is(cell, "table:table-cell") { CellNode::Cell(cell) } else if is(cell, "table:covered-table-cell") { CellNode::Covered } else { continue };
                     cells.extend(std::iter::repeat_n(one, n));
                 }

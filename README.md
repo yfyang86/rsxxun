@@ -273,7 +273,8 @@ streams of its own (`WpsCustomData`, `ETExtData`) is not read.
 **OpenDocument spreadsheets (experimental).** `xxun xlsx a.ods` and
 `xxun pdf a.ods` read the data: every sheet, its values with their types, its
 merged cells. A formula is written as the result the file stores (one it
-stores no result for shows a line saying so), fonts, fills, borders, pictures
+stores none for — an empty text among them, which LibreOffice stores the
+same way — is a blank cell, counted in the note), fonts, fills, borders, pictures
 and charts are left out, and a number format is kept only for a date, a time,
 a percentage or a currency — a date prints as its serial number where the
 column is too narrow. The note says so.

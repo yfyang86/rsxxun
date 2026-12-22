@@ -23,7 +23,7 @@
 
 use gridcraft_core::{CellRef, MAX_COLS, RangeRef, Value};
 use gridcraft_engine::cmd::print::SheetLayout;
-use gridcraft_model::{HAlign, Sheet, Workbook};
+use gridcraft_model::{Borders, HAlign, NumFmt, PatternType, Sheet, Style, StyleId, Workbook};
 use gridcraft_pdf::Font;
 use std::collections::HashMap;
 
@@ -60,8 +60,19 @@ pub fn widen(book: &mut Workbook, laid_out: &mut [SheetLayout]) -> Overflow {
         }
         let plan = plan(sheet, book, lay);
         if plan.widen {
+            // The rows and columns formatted as a whole: their fill and their
+            // borders end with the sheet's last column, as Excel prints them.
+            let painted = |style: Option<StyleId>| {
+                style.is_some_and(|id| {
+                    let style = book.styles.get(id);
+                    style.fill.pattern != PatternType::None || style.borders != Borders::default()
+                })
+            };
+            let rows: Vec<u32> = sheet.rows.iter().filter(|(_, row)| painted(row.style)).map(|(row, _)| *row).collect();
+            let columns: Vec<u32> = sheet.cols.iter().filter(|(_, col)| painted(col.style)).map(|(col, _)| *col).collect();
+            let unpainted = book.styles.intern(Style { num_fmt: NumFmt("@".into()), ..Style::default() });
             let sheet = std::sync::Arc::make_mut(&mut book.sheets[lay.sheet]);
-            if widen_band(sheet, lay) {
+            if widen_band(sheet, lay, &Painted { rows, columns, unpainted }) {
                 done.bands_widened += 1;
             }
         }
@@ -215,10 +226,21 @@ fn room_on_the_paper(sheet: &Sheet, lay: &SheetLayout) -> f32 {
     (paper / k - lay.heading_w - titles - band).max(0.0)
 }
 
+/// The rows and columns of a sheet formatted as a whole with a fill or a
+/// border, and a format that paints nothing.
+struct Painted {
+    rows: Vec<u32>,
+    columns: Vec<u32>,
+    unpainted: StyleId,
+}
+
+/// The cells added to keep whole-row formats off the added columns, at most.
+const PAINTED_CELLS_BUDGET: usize = 200_000;
+
 /// End the sheet's last column band where the paper ends: the empty
 /// columns right of it as far as they fit, and a last one as wide as what
 /// is left.
-fn widen_band(sheet: &mut Sheet, lay: &mut SheetLayout) -> bool {
+fn widen_band(sheet: &mut Sheet, lay: &mut SheetLayout, painted: &Painted) -> bool {
     let (_, end) = lay.col_bands[lay.col_bands.len() - 1];
     let mut room = room_on_the_paper(sheet, lay);
     if room < 1.0 || end + 1 >= MAX_COLS {
@@ -236,6 +258,11 @@ fn widen_band(sheet: &mut Sheet, lay: &mut SheetLayout) -> bool {
     let mut col = end + 1;
     let mut new_end = end;
     while col < MAX_COLS && col > last_with_cells && room >= 1.0 {
+        // A column formatted as a whole ends the band, and so does what the
+        // rows formatted as a whole would cost in cells.
+        if painted.columns.contains(&col) || (col - end) as usize * painted.rows.len() > PAINTED_CELLS_BUDGET {
+            break;
+        }
         let width = sheet.col_width(col);
         if width <= room + 0.01 {
             new_end = col;
@@ -249,6 +276,14 @@ fn widen_band(sheet: &mut Sheet, lay: &mut SheetLayout) -> bool {
             break;
         }
     }
+    // An empty cell of a row formatted as a whole takes the row's format,
+    // and the engine would paint it across the added columns: there the
+    // row holds a cell of a format that paints nothing.
+    for &row in &painted.rows {
+        for col in end + 1..=new_end {
+            sheet.cells.set(CellRef::new(row, col), gridcraft_model::Cell::styled(Value::Empty, painted.unpainted));
+        }
+    }
     lay.col_bands.last_mut().expect("a last band").1 = new_end;
     new_end > end
 }
@@ -257,7 +292,6 @@ fn widen_band(sheet: &mut Sheet, lay: &mut SheetLayout) -> bool {
 mod tests {
     use super::*;
     use gridcraft_engine::cmd::print::{PrintOptions, layouts};
-    use gridcraft_model::StyleId;
 
     fn laid(book: &Workbook) -> Vec<SheetLayout> {
         layouts(
@@ -443,5 +477,32 @@ mod tests {
         let mut lays = laid(&book);
         let done = widen(&mut book, &mut lays);
         assert_eq!(done, Overflow::default());
+    }
+
+    /// A row and a column formatted as a whole: the row's fill ends with
+    /// the sheet's last column — the cells of the added columns take a
+    /// format that paints nothing — and the band ends before the column.
+    #[test]
+    fn a_row_or_a_column_formatted_as_a_whole_is_not_painted_past_the_sheet() {
+        let mut book = with(&[("A1", "head"), ("A2", &"word ".repeat(80))]);
+        let filled = book.styles.intern(Style { fill: gridcraft_model::Fill::solid(gridcraft_model::Color::rgb(0x1F, 0x4E, 0x78)), ..Style::default() });
+        {
+            let sheet = std::sync::Arc::make_mut(&mut book.sheets[0]);
+            sheet.rows.entry(0).or_default().style = Some(filled);
+            sheet.cols.entry(4).or_default().style = Some(filled);
+        }
+        let mut laid_out = laid(&book);
+        let done = widen(&mut book, &mut laid_out);
+        assert_eq!(done.bands_widened, 1);
+        let (_, end) = laid_out[0].col_bands[0];
+        assert_eq!(end, 3, "the band ends before the column formatted as a whole");
+        let sheet = &book.sheets[0];
+        for col in 1..=end {
+            let at = CellRef::new(0, col);
+            assert_eq!(book.styles.get(sheet.style_id(at)).fill.pattern, PatternType::None, "column {col} of the filled row");
+            assert!(sheet.value(at).is_empty());
+        }
+        // The text of the second row still has the added room.
+        assert!(sheet.style_id(CellRef::new(1, 1)) == StyleId::DEFAULT);
     }
 }

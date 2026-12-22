@@ -317,6 +317,14 @@ fn a_name_that_lies(ctx: &RunCtx, input: &InputFile, format: &str) -> anyhow::Re
     let out = ctx.outputs.get(&input.path).cloned().context("internal: missing precomputed output path")?;
     if format == ctx.target.ext() {
         let bytes = std::fs::read(&input.path).with_context(|| format!("reading {}", input.path.display()))?;
+        // A macro-enabled package or a template is not what the target's
+        // name says: Word and Excel refuse one under `.docx` or `.xlsx`.
+        if let Some(kind) = not_the_plain_package(&bytes, format) {
+            return Ok(Some(ConvertOutcome::Skipped(
+                out,
+                format!("{} is {kind} named .{named}: not copied as .{format}, which the applications refuse to open it under; give it its own extension", input.path.display()),
+            )));
+        }
         write_out(&out, &bytes)?;
         return Ok(Some(ConvertOutcome::Converted(out, Some(format!("copied as it is: {} named .{named}", what_it_is(format))))));
     }
@@ -334,6 +342,32 @@ fn a_name_that_lies(ctx: &RunCtx, input: &InputFile, format: &str) -> anyhow::Re
         out,
         format!("{} is {}, not {what_the_target_makes}: this target makes .{} from .{}", input.path.display(), what_it_is(format), ctx.target.ext(), ctx.target.accepts().join(", .")),
     )))
+}
+
+/// What a package is where it is not the plain document, workbook or
+/// presentation its family's extension names: by the content type of its
+/// main part. `None`: it is the plain one, or not a package that says.
+fn not_the_plain_package(bytes: &[u8], format: &str) -> Option<&'static str> {
+    use std::io::Read;
+    let plain = match format {
+        "docx" => "wordprocessingml.document.main+xml",
+        "xlsx" => "spreadsheetml.sheet.main+xml",
+        "pptx" => "presentationml.presentation.main+xml",
+        _ => return None,
+    };
+    let mut zip = zip::ZipArchive::new(std::io::Cursor::new(bytes)).ok()?;
+    let mut types = String::new();
+    zip.by_name("[Content_Types].xml").ok()?.take(4 << 20).read_to_string(&mut types).ok()?;
+    if types.contains(plain) {
+        None
+    } else if types.contains("macroEnabled") {
+        Some("a macro-enabled package")
+    } else if types.contains("template.main+xml") {
+        Some("a template")
+    } else {
+        // Nothing this crate knows the name of: copied as before.
+        None
+    }
 }
 
 fn convert_to_output(ctx: &RunCtx, input: &InputFile) -> anyhow::Result<ConvertOutcome> {
@@ -444,6 +478,12 @@ fn convert_to_output(ctx: &RunCtx, input: &InputFile) -> anyhow::Result<ConvertO
         Target::Pdf | Target::Md => {
             // A PDF is no input of the Markdown target (README); said as
             // what it is, where anydoc's message named a function of its own.
+            // The names WPS Office gives its files are other programs' too
+            // (Microsoft Works wrote `.wps`): one whose bytes are no Office
+            // file is skipped, as `docx`, `xlsx` and `pptx` skip it.
+            if matches!(format.as_str(), "wps" | "et" | "dps") {
+                return Ok(ConvertOutcome::Skipped(out, format!("{} is not an Office file under a WPS Office name: nothing this target reads", input.path.display())));
+            }
             if ctx.target == Target::Md && format == "pdf" {
                 return Ok(ConvertOutcome::Skipped(out, format!("{} is a PDF: this target reads documents, workbooks and decks", input.path.display())));
             }

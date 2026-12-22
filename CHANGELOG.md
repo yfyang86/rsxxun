@@ -48,6 +48,26 @@ change is here.
   the release comparison (S47): which output survived depended on
   which child ended first.
 
+- **Found by a review of the experimental formats, before any release.**
+  In an OpenDocument presentation: a part nested deeper than 256
+  elements is refused (the XML parser's stack ended the run on one), a
+  table row is read up to 1,000 cells (a row naming millions took the
+  memory of the run), a turned shape lies where it lay and turns the way
+  it did, a shape's own style gives its text its size, colour and weight,
+  and a picture held as SVG with a PNG beside it shows the PNG.
+  `md --ir-mode` reads a presentation through the deck model, slide by
+  slide. The order of the formulas without a stored result is found
+  within the workbook's 20 seconds and without the cube of a circle's
+  size. A file the Word, workbook or
+  slide engine refuses is salvaged under a WPS Office name as under its
+  own. `pdf` and `md` skip a file of another program under `.wps`, `.et`
+  or `.dps`. A page widened for a long text no longer paints the fill
+  and borders of rows and columns formatted as a whole across the added
+  room. A formula of an `.ods` with an empty text as its result is a
+  blank cell, where it showed the reader's mark. A macro-enabled package
+  or a template under a legacy name is skipped with what it is, where it
+  was copied under an extension the applications refuse it under.
+
 ### Added (experimental)
 - **WPS Office files convert.** WPS Writer, Spreadsheets and Presentation
   save in the Office 97-2003 formats under names of their own — `.wps`,

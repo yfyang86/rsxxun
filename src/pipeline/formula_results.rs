@@ -56,12 +56,13 @@ pub fn calculate(book: &mut Workbook) -> Calculated {
     if uncached.iter().all(Vec::is_empty) {
         return Calculated::default();
     }
-    let order = in_reading_order(book, &uncached);
+    // The time is the workbook's: finding the order is part of it.
+    let begun = Instant::now();
+    let order = in_reading_order(book, &uncached, begun);
     let mut done = Calculated {
         not_calculated: uncached.iter().map(Vec::len).sum::<usize>() - order.len(),
         results: 0,
     };
-    let begun = Instant::now();
     for &(si, cell) in &order {
         let Some(formula) = book
             .sheet(si)
@@ -105,85 +106,106 @@ pub fn calculate(book: &mut Workbook) -> Calculated {
     done
 }
 
+/// What the pass that orders the formulas may hold at once of what they
+/// read, in cells: a column of formulas that each read the whole column
+/// must not take the memory of the run.
+const READS_HELD: usize = 8_000_000;
+
 /// The formulas without a stored result, each after the ones it reads: a
 /// cell is listed once the cells it reads of the same kind are listed. The
-/// cells of a circle are left out.
-fn in_reading_order(book: &Workbook, uncached: &[Vec<(usize, CellRef)>]) -> Vec<(usize, CellRef)> {
+/// cells of a circle are left out, and so is what was not reached when the
+/// workbook's time, or what the pass may hold, was used up.
+fn in_reading_order(book: &Workbook, uncached: &[Vec<(usize, CellRef)>], begun: Instant) -> Vec<(usize, CellRef)> {
     let mut calc = gridcraft_calc::Calc::new();
     calc.rebuild(book);
-    let index: Vec<HashMap<CellRef, ()>> = uncached
+    // The formulas without a result of each sheet, by column, their rows in
+    // order: what a range holds of them is found without visiting its cells.
+    let by_column: Vec<std::collections::BTreeMap<u32, Vec<u32>>> = uncached
         .iter()
-        .map(|list| list.iter().map(|&(_, cell)| (cell, ())).collect())
+        .map(|list| {
+            let mut columns: std::collections::BTreeMap<u32, Vec<u32>> = Default::default();
+            for &(_, cell) in list {
+                columns.entry(cell.col).or_default().push(cell.row);
+            }
+            columns.values_mut().for_each(|rows| rows.sort_unstable());
+            columns
+        })
         .collect();
     // The formulas without a result that one formula reads, by its static precedents.
     let reads = |key: (usize, CellRef)| -> Vec<(usize, CellRef)> {
         let mut out = Vec::new();
         for area in calc.graph.precedents_of(key) {
-            let list = &uncached[area.sheet];
-            if list.is_empty() {
-                continue;
-            }
-            if area.range.count() as usize <= list.len() {
-                out.extend(
-                    area.range
-                        .iter()
-                        .filter(|cell| index[area.sheet].contains_key(cell))
-                        .map(|cell| (area.sheet, cell)),
-                );
-            } else {
-                out.extend(
-                    list.iter()
-                        .filter(|(_, cell)| area.range.contains(*cell))
-                        .copied(),
-                );
+            let Some(columns) = by_column.get(area.sheet) else { continue };
+            let (from, to) = (area.range.start, area.range.end);
+            for (&col, rows) in columns.range(from.col..=to.col) {
+                let first = rows.partition_point(|row| *row < from.row);
+                let after = rows.partition_point(|row| *row <= to.row);
+                out.extend(rows[first..after].iter().map(|&row| (area.sheet, CellRef::new(row, col))));
             }
         }
         out
     };
     // 1: on the stack being read; 2: listed; 3: in a circle.
     let mut state: HashMap<(usize, CellRef), u8> = HashMap::new();
-    let (mut stack, mut on_stack): (Vec<(usize, CellRef)>, HashMap<(usize, CellRef), usize>) =
-        (Vec::new(), HashMap::new());
-    let mut in_circle: Vec<(usize, CellRef)> = Vec::new();
+    let mut on_stack: HashMap<(usize, CellRef), usize> = HashMap::new();
     let mut order = Vec::new();
-    // (the formula, what it reads of the same kind, the next of them)
-    let mut frames: Vec<((usize, CellRef), Vec<(usize, CellRef)>, usize)> = Vec::new();
+    /// A formula being read: what it reads of the same kind, the next of
+    /// them, and the lowest place on the stack that it, or a formula read
+    /// from it, reads back to. One that reads back to its own place or
+    /// below is in a circle.
+    struct Frame {
+        key: (usize, CellRef),
+        reads: Vec<(usize, CellRef)>,
+        next: usize,
+        back_to: usize,
+    }
+    let mut frames: Vec<Frame> = Vec::new();
+    let mut held = 0usize;
+    let mut steps = 0u32;
     for list in uncached {
         for &start in list {
             if state.contains_key(&start) {
                 continue;
             }
             state.insert(start, 1);
-            on_stack.insert(start, stack.len());
-            stack.push(start);
-            frames.push((start, reads(start), 0));
+            on_stack.insert(start, frames.len());
+            let first = reads(start);
+            held += first.len();
+            frames.push(Frame { key: start, reads: first, next: 0, back_to: usize::MAX });
             while let Some(frame) = frames.last_mut() {
-                if frame.2 < frame.1.len() {
-                    let next = frame.1[frame.2];
-                    frame.2 += 1;
+                steps = steps.wrapping_add(1);
+                if held > READS_HELD || (steps % 1024 == 0 && begun.elapsed() > TIME_PER_WORKBOOK) {
+                    // What is listed is in order; the rest is not calculated.
+                    return order;
+                }
+                if frame.next < frame.reads.len() {
+                    let next = frame.reads[frame.next];
+                    frame.next += 1;
                     match state.get(&next) {
                         Some(2 | 3) => {}
-                        Some(1) => {
-                            // It is being read: every formula from it to the top of the stack is in a circle.
-                            let from = on_stack[&next];
-                            in_circle.extend_from_slice(&stack[from..]);
-                        }
+                        // It is being read: every formula from it to the top of the stack is in a circle.
+                        Some(1) => frame.back_to = frame.back_to.min(on_stack[&next]),
                         _ => {
                             state.insert(next, 1);
-                            on_stack.insert(next, stack.len());
-                            stack.push(next);
-                            frames.push((next, reads(next), 0));
+                            on_stack.insert(next, frames.len());
+                            let its = reads(next);
+                            held += its.len();
+                            frames.push(Frame { key: next, reads: its, next: 0, back_to: usize::MAX });
                         }
                     }
                 } else {
-                    let (key, _, _) = frames.pop().expect("a frame");
-                    stack.pop();
-                    on_stack.remove(&key);
-                    if in_circle.contains(&key) {
-                        state.insert(key, 3);
+                    let done = frames.pop().expect("a frame");
+                    held -= done.reads.len();
+                    on_stack.remove(&done.key);
+                    if done.back_to <= frames.len() {
+                        state.insert(done.key, 3);
+                        // The formula that read it is in the same circle, as far as this one read back.
+                        if let Some(reader) = frames.last_mut() {
+                            reader.back_to = reader.back_to.min(done.back_to);
+                        }
                     } else {
-                        state.insert(key, 2);
-                        order.push(key);
+                        state.insert(done.key, 2);
+                        order.push(done.key);
                     }
                 }
             }
@@ -368,5 +390,19 @@ mod tests {
         assert_eq!(value(3, "A2"), Value::Number(90.0));
         assert_eq!(value(4, "A1"), Value::Text("合计: 140".into()));
         assert_eq!(value(4, "A2"), Value::Text("none".into()));
+    }
+
+    /// A column of formulas that each sum the whole column, themselves
+    /// among them: every one is in the circle, found in the time a sheet
+    /// takes and not in the cube of their number.
+    #[test]
+    fn a_column_that_sums_itself_is_a_circle_found_at_once() {
+        let n = 4000;
+        let cells: Vec<(String, Cell)> = (1..=n).map(|row| (format!("A{row}"), formula(&format!("SUM(A$1:A${n})")))).collect();
+        let cells: Vec<(&str, Cell)> = cells.iter().map(|(at, cell)| (at.as_str(), cell.clone())).collect();
+        let mut book = book_with(&cells);
+        let begun = Instant::now();
+        assert_eq!(calculate(&mut book), Calculated { results: 0, not_calculated: n });
+        assert!(begun.elapsed() < Duration::from_secs(10), "{:?}", begun.elapsed());
     }
 }

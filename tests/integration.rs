@@ -1185,7 +1185,95 @@ fn an_opendocument_presentation_is_taken_for_a_deck() {
     let md = tmp.path().join("md");
     convert("md", &odp, &md, &["--ir-mode"]);
     let text = std::fs::read_to_string(md.join("deck.md")).unwrap();
-    for expected in ["OpenDocument **deck**", "First point", "Not shown", "Speaker notes of the first slide.", "One wide cell"] {
+    // Through the deck model: the title is its slide's heading, and a
+    // run's weight is kept where the text is a paragraph's.
+    for expected in ["## Slide 1: OpenDocument deck", "**Nested**", "First point", "Not shown", "Speaker notes of the first slide.", "One wide cell"] {
         assert!(text.contains(expected), "{expected} not in the Markdown: {text}");
     }
+}
+
+/// `md --ir-mode` reads an OpenDocument presentation through the deck
+/// model, as it reads every deck: a section for each slide, the hidden one
+/// said so, the notes under their slide.
+#[test]
+fn an_opendocument_presentation_is_read_slide_by_slide_for_the_ir() {
+    let tmp = tempfile::tempdir().unwrap();
+    let out = tmp.path().join("md");
+    convert("md", &fixture("odf/deck.odp"), &out, &["--ir-mode"]);
+    let json: serde_json::Value = serde_json::from_slice(&std::fs::read(out.join("deck.json")).unwrap()).unwrap();
+    assert_eq!(json["source"]["engine"], "deckcraft");
+    let text = std::fs::read_to_string(out.join("deck.md")).unwrap();
+    for expected in ["## Slide 1", "## Slide 2 (hidden)", "## Slide 3", "### Speaker notes"] {
+        assert!(text.contains(expected), "{expected:?} in\n{text}");
+    }
+}
+
+/// A file the Word engine refuses is salvaged under a WPS Office name as
+/// it is under `.doc`: the bundled engine is handed what the bytes are,
+/// not the name.
+#[test]
+fn a_refused_file_under_a_wps_name_is_salvaged_as_under_its_own() {
+    let tmp = tempfile::tempdir().unwrap();
+    let wps = tmp.path().join("refused.wps");
+    std::fs::copy(fixture("refused/word-refused.doc"), &wps).unwrap();
+    let notes = convert("docx", &wps, &tmp.path().join("out"), &[]);
+    assert_eq!(notes[0].1, "done");
+    assert!(notes[0].2.starts_with("salvaged: formatting and page not kept ("), "{:?}", notes[0]);
+    assert!(tmp.path().join("out/refused.docx").exists());
+}
+
+/// A walk collects the names WPS Office gives its files; a file of another
+/// program under one of them is skipped by `pdf` and `md` as by the other
+/// targets, and the run does not fail for it.
+#[test]
+fn a_file_of_another_program_under_a_wps_name_is_skipped() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path().join("in");
+    std::fs::create_dir(&dir).unwrap();
+    std::fs::copy(fixture("sample1.docx"), dir.join("a.docx")).unwrap();
+    std::fs::write(dir.join("works.wps"), b"\x01\xfe Microsoft Works word processor ".repeat(40)).unwrap();
+    for target in ["pdf", "md"] {
+        let notes = convert(target, &dir, &tmp.path().join(target), &[]);
+        let works = notes.iter().find(|n| n.0.contains("works")).expect("the .wps is in the record");
+        assert_eq!(works.1, "skipped", "{target}: {works:?}");
+        assert!(notes.iter().any(|n| n.0.contains("a") && n.1 == "done"), "{target}: {notes:?}");
+    }
+}
+
+/// A macro-enabled package or a template under a legacy name is not copied
+/// under the plain extension, which Word and Excel refuse to open it under;
+/// the plain document under that name still is.
+#[test]
+fn a_macro_or_template_package_under_a_legacy_name_is_not_copied() {
+    use std::io::{Read, Write};
+    let tmp = tempfile::tempdir().unwrap();
+    let plain = "application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml";
+    let cases = [("macro", "application/vnd.ms-word.document.macroEnabled.main+xml", "a macro-enabled package"), ("template", "application/vnd.openxmlformats-officedocument.wordprocessingml.template.main+xml", "a template")];
+    for (name, kind, said) in cases {
+        let mut source = zip::ZipArchive::new(std::fs::File::open(fixture("sample1.docx")).unwrap()).unwrap();
+        let mut package = zip::ZipWriter::new(std::fs::File::create(tmp.path().join(format!("{name}.doc"))).unwrap());
+        for i in 0..source.len() {
+            let mut part = source.by_index(i).unwrap();
+            let name = part.name().unwrap().into_owned();
+            let mut data = Vec::new();
+            part.read_to_end(&mut data).unwrap();
+            if name == "[Content_Types].xml" {
+                let types = String::from_utf8(data).unwrap();
+                assert!(types.contains(plain));
+                data = types.replace(plain, kind).into_bytes();
+            }
+            package.start_file(name, zip::write::SimpleFileOptions::default()).unwrap();
+            package.write_all(&data).unwrap();
+        }
+        package.finish().unwrap();
+        let out = tmp.path().join(format!("out-{name}"));
+        let notes = convert("docx", &tmp.path().join(format!("{name}.doc")), &out, &[]);
+        assert_eq!(notes[0].1, "skipped", "{notes:?}");
+        assert!(notes[0].2.contains(said) && notes[0].2.contains("not copied as .docx"), "{notes:?}");
+        assert!(!out.join(format!("{name}.docx")).exists());
+    }
+    let named = tmp.path().join("plain.doc");
+    std::fs::copy(fixture("sample1.docx"), &named).unwrap();
+    let notes = convert("docx", &named, &tmp.path().join("out-plain"), &[]);
+    assert!(notes[0].2.starts_with("copied as it is"), "{notes:?}");
 }

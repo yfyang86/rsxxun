@@ -89,7 +89,7 @@ fn salvage(input: &Path, out: &Path) -> anyhow::Result<PptxReport> {
     let mut options = office_oxide::options::ParseOptions::default();
     options.lazy_pictures = true;
 
-    let doc = office_oxide::Document::open_with(input, &options)
+    let doc = super::to_docx::open_bundled(input, Some(&options))
         .with_context(|| format!("opening {}", input.display()))?;
     let report = doc
         .as_ppt()
@@ -114,7 +114,7 @@ fn has_macros(input: &Path, cfg: &RunConfig) -> bool {
     let mut options = office_oxide::options::ParseOptions::default();
     options.lazy_pictures = true;
     options.limits.memory_bytes = cfg.mem_limit_bytes();
-    office_oxide::Document::open_with(input, &options)
+    super::to_docx::open_bundled(input, Some(&options))
         .ok()
         .and_then(|doc| doc.as_ppt().map(|ppt| ppt.has_macros()))
         .unwrap_or(false)

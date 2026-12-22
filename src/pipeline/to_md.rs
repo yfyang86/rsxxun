@@ -197,9 +197,10 @@ pub fn to_markdown_via_ir(
     write_converted(&target, converted, engine, 0)
 }
 
-/// The packages deckcraft reads: PowerPoint 97-2003 and PowerPoint 2007 and up.
+/// The decks read into deckcraft's model: PowerPoint 97-2003, PowerPoint
+/// 2007 and up, and an OpenDocument presentation (`xxun-odp`).
 pub(crate) fn is_deck(format: &str) -> bool {
-    matches!(format, "ppt" | "pps" | "pot" | "pptx" | "ppsx" | "potx" | "pptm" | "ppsm" | "potm")
+    matches!(format, "ppt" | "pps" | "pot" | "pptx" | "ppsx" | "potx" | "pptm" | "ppsm" | "potm" | "odp")
 }
 
 /// Where a conversion reads and writes: its file, its bytes, its output, the
@@ -301,7 +302,7 @@ pub(crate) fn read_workbook(bytes: &[u8]) -> Result<(gridcraft_model::Workbook, 
     match gridcraft_xlsx::sniff(bytes) {
         Format::Xls => gridcraft_xlsx::read_xls(bytes),
         Format::Xlsb => gridcraft_xlsx::read_xlsb(bytes),
-        Format::Ods => gridcraft_xlsx::read_ods(bytes),
+        Format::Ods => gridcraft_xlsx::read_ods(bytes).map(|(book, report)| blank_results_of_ods(book, report)),
         Format::Xlsx => gridcraft_xlsx::read_xlsx(bytes),
         Format::Encrypted => Err(IoError::Format("the workbook is password-protected".into())),
         Format::Csv => Err(IoError::Format("a text file, not a workbook: CSV is not read here".into())),
@@ -319,6 +320,41 @@ pub(crate) fn read_workbook(bytes: &[u8]) -> Result<(gridcraft_model::Workbook, 
             )
         }),
     }
+}
+
+/// What the engine's reader writes in a formula cell of an OpenDocument
+/// spreadsheet that stores neither a value nor a text.
+const ODS_NO_RESULT: &str = "[Unavailable ODS formula result]";
+
+/// LibreOffice stores a formula whose result is an empty text —
+/// `=IF(A1>9;"big";"")` — as a formula with no value at all, and the
+/// engine's reader marks such a cell with a line of its own. The
+/// application shows a blank cell there: so does this, and the note counts
+/// them (a formula whose result was never stored reads the same way).
+fn blank_results_of_ods(mut book: gridcraft_model::Workbook, mut report: gridcraft_xlsx::ReadReport) -> (gridcraft_model::Workbook, gridcraft_xlsx::ReadReport) {
+    let mut blank = 0usize;
+    for sheet in &mut book.sheets {
+        let marked: Vec<gridcraft_core::CellRef> = sheet.cells.iter().filter(|(_, cell)| matches!(&cell.value, gridcraft_core::Value::Text(text) if &**text == ODS_NO_RESULT)).map(|(at, _)| at).collect();
+        if marked.is_empty() {
+            continue;
+        }
+        let sheet = std::sync::Arc::make_mut(sheet);
+        for at in marked {
+            if let Some(cell) = sheet.cells.get_mut(at) {
+                cell.value = gridcraft_core::Value::Empty;
+                blank += 1;
+            }
+        }
+    }
+    if blank > 0 {
+        for warning in &mut report.warnings {
+            if let Some(at) = warning.find(" A formula without either") {
+                warning.truncate(at);
+            }
+        }
+        report.warnings.push(format!("{blank} formula(s) with an empty text as their result, or none stored (the file does not tell them apart): left blank"));
+    }
+    (book, report)
 }
 
 /// Below this many rows a pool costs more than it gives: the writer
@@ -439,5 +475,30 @@ fn count_blocks(bundle: &crate::ir::Bundle) -> usize {
         Kind::Slides(slides) => {
             slides.slides.iter().map(|s| walk(&s.blocks) + walk(&s.notes)).sum::<usize>() + slides.backdrops.iter().map(|b| walk(&b.blocks)).sum::<usize>()
         }
+    }
+}
+
+#[cfg(test)]
+mod ods_tests {
+    use super::*;
+    use gridcraft_core::{CellRef, Value};
+
+    /// The engine's mark for a formula with no stored value is a blank
+    /// cell, counted in the note; any other text is left as it is.
+    #[test]
+    fn a_formula_of_an_ods_with_no_stored_value_is_blank() {
+        let mut book = gridcraft_model::Workbook::new();
+        {
+            let sheet = std::sync::Arc::make_mut(&mut book.sheets[0]);
+            sheet.set_value(CellRef::new(0, 0), Value::Text(ODS_NO_RESULT.into()));
+            sheet.set_value(CellRef::new(0, 1), Value::Text("kept".into()));
+        }
+        let mut report = gridcraft_xlsx::ReadReport::default();
+        report.warnings.push("Kept as text. A formula without either is marked [Unavailable ODS formula result].".into());
+        let (book, report) = blank_results_of_ods(book, report);
+        assert!(book.sheets[0].value(CellRef::new(0, 0)).is_empty());
+        assert_eq!(book.sheets[0].value(CellRef::new(0, 1)), Value::Text("kept".into()));
+        assert_eq!(report.warnings[0], "Kept as text.");
+        assert!(report.warnings[1].starts_with("1 formula(s) with an empty text as their result"), "{:?}", report.warnings);
     }
 }

@@ -93,8 +93,58 @@ pub fn import(bytes: &[u8]) -> Result<(Presentation, Vec<String>), OdpError> {
 
 /// A part of the package as a tree; a damaged one is said so.
 fn parse<'a>(xml: &'a str, part: &str) -> Result<roxmltree::Document<'a>, OdpError> {
+    // The parser takes a level of its stack for each element inside another:
+    // a part nested past any document's depth is refused before it is parsed.
+    if nesting(xml) > MAX_NESTING {
+        return Err(OdpError::Damaged(format!("{part}: elements nested deeper than {MAX_NESTING}")));
+    }
     roxmltree::Document::parse_with_options(xml, roxmltree::ParsingOptions { nodes_limit: 4_000_000, ..Default::default() })
         .map_err(|e| OdpError::Damaged(format!("{part}: {e}")))
+}
+
+/// How deep the elements of a part may lie in one another. LibreOffice's
+/// own files stay under thirty.
+const MAX_NESTING: usize = 256;
+
+/// The deepest an element of `xml` lies inside others, by its tags alone.
+fn nesting(xml: &str) -> usize {
+    let b = xml.as_bytes();
+    let skip_to = |from: usize, end: &[u8]| b[from..].windows(end.len()).position(|w| w == end).map_or(b.len(), |at| from + at + end.len());
+    let (mut i, mut depth, mut deepest) = (0usize, 0usize, 0usize);
+    while i < b.len() {
+        if b[i] != b'<' {
+            i += 1;
+        } else if b[i..].starts_with(b"<!--") {
+            i = skip_to(i, b"-->");
+        } else if b[i..].starts_with(b"<![CDATA[") {
+            i = skip_to(i, b"]]>");
+        } else if b[i..].starts_with(b"<?") {
+            i = skip_to(i, b"?>");
+        } else if b[i..].starts_with(b"<!") {
+            i = skip_to(i, b">");
+        } else if b[i..].starts_with(b"</") {
+            depth = depth.saturating_sub(1);
+            i = skip_to(i, b">");
+        } else {
+            // A start tag, to its `>` outside a quoted value.
+            let mut quote = 0u8;
+            let mut j = i + 1;
+            while j < b.len() && (quote != 0 || b[j] != b'>') {
+                if quote == 0 && (b[j] == b'"' || b[j] == b'\'') {
+                    quote = b[j];
+                } else if b[j] == quote {
+                    quote = 0;
+                }
+                j += 1;
+            }
+            if j > 0 && b.get(j - 1) != Some(&b'/') {
+                depth += 1;
+                deepest = deepest.max(depth);
+            }
+            i = j + 1;
+        }
+    }
+    deepest
 }
 
 /// Said in the note of every OpenDocument presentation.
@@ -246,24 +296,22 @@ impl Reader {
         let xfrm = self.xfrm_of(node);
         let style = self.st.resolve(shape_style(node), styles::Family::Graphic);
         let mut s = Shape { name: at(node, "draw:name").unwrap_or_default().to_string(), xfrm: Some(xfrm), ..Default::default() };
-        let image = node.children().find(|c| is(c, "draw:image"));
         let table = node.children().find(|c| is(c, "table:table"));
         let object = node.children().find(|c| OBJECTS.iter().any(|t| is(c, t)));
+        // A frame may hold one picture in several formats (a vector one, then
+        // a PNG of it): the first the reader can carry.
+        let images: Vec<&str> = node.children().filter(|c| is(c, "draw:image")).map(|image| at(image, "xlink:href").unwrap_or_default()).collect();
         if let Some(table) = table {
             // A table's frame holds the table; the picture beside it is
             // LibreOffice's preview of the table, for readers without one.
             s.kind = ShapeKind::Table(self.table(table, xfrm.w, xfrm.h));
-        } else if let Some(image) = image {
-            match self.picture(at(image, "xlink:href").unwrap_or_default()) {
+        } else if object.is_some() || !images.is_empty() {
+            // A picture; or an embedded object: the picture the file keeps
+            // of it, where the reader can draw that, else an empty box.
+            match images.iter().find_map(|href| self.picture(href)) {
                 Some(media) => s.kind = ShapeKind::Picture { fill: PictureFill { media, ..Default::default() } },
+                None if object.is_some() => self.left.objects += 1,
                 None => self.left.pictures_unread += 1,
-            }
-        } else if object.is_some() {
-            // An embedded object: the picture the file keeps of it, where the
-            // reader can draw that; else an empty box of its size.
-            let shown = image.and_then(|image| self.picture(at(image, "xlink:href").unwrap_or_default())).is_some();
-            if !shown {
-                self.left.objects += 1;
             }
         }
         let class = at(node, "presentation:class");
@@ -306,6 +354,9 @@ impl Reader {
         let own = self.st.resolve(at(node, "draw:text-style-name"), styles::Family::Text);
         let master = self.st.master_text(&self.master, at(node, "presentation:class").unwrap_or_default());
         let mut run = text::run_props(&own, &self.st);
+        // The shape's own style and the styles above it, before the master's
+        // frame of its class: a style's text properties are its text's.
+        run.inherit(&text::run_props(&self.st.own(shape_style(node)), &self.st));
         run.inherit(&text::run_props(&master, &self.st));
         run.inherit(&text::run_props(&self.st.resolve(None, styles::Family::Graphic), &self.st));
         let body = self.paragraphs(node, &text::TextCtx::new(run));
@@ -418,9 +469,11 @@ fn transform(t: &str, w: f64, h: f64) -> Option<(f64, f64, f64)> {
     if !said {
         return None;
     }
+    // The file's angle is counter-clockwise (LibreOffice writes a shape turned
+    // 30 degrees clockwise as `rotate (-0.5236)`); the model's is clockwise.
     let (c, s) = (rot.to_radians().cos(), rot.to_radians().sin());
-    let (cx, cy) = (x + c * w / 2.0 - s * h / 2.0, y + s * w / 2.0 + c * h / 2.0);
-    Some((cx - w / 2.0, cy - h / 2.0, rot))
+    let (cx, cy) = (x + c * w / 2.0 + s * h / 2.0, y - s * w / 2.0 + c * h / 2.0);
+    Some((cx - w / 2.0, cy - h / 2.0, (-rot).rem_euclid(360.0)))
 }
 
 /// The box a group's children lie in.

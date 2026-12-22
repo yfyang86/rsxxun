@@ -18,11 +18,39 @@ pub fn doc_to_docx(input: &Path, out: &Path, cfg: &RunConfig) -> anyhow::Result<
     }
     options.limits.memory_bytes = cfg.mem_limit_bytes();
 
-    let doc = Document::open_with(input, &options)
+    let doc = open_bundled(input, Some(&options))
         .with_context(|| format!("opening {}", input.display()))?;
     doc.save_as(out)
         .with_context(|| format!("writing {}", out.display()))?;
     Ok(())
+}
+
+/// Open a file with the bundled engine. The engine picks its reader by the
+/// file's extension: an Office 97-2003 file under a name it does not know —
+/// a `.wps`, an `.et`, a `.dps`, or any name that lies — is handed to it as
+/// what its bytes are (`discover::format_of`), so that what it salvages of
+/// a `.doc` it salvages of the same bytes under another name.
+pub(crate) fn open_bundled(input: &Path, options: Option<&office_oxide::options::ParseOptions>) -> anyhow::Result<Document> {
+    let named = crate::discover::ext_of(input).unwrap_or_default();
+    let format = match crate::discover::format_of(input).as_deref() {
+        Ok("doc") => Some(office_oxide::DocumentFormat::Doc),
+        Ok("xls") => Some(office_oxide::DocumentFormat::Xls),
+        Ok("ppt") => Some(office_oxide::DocumentFormat::Ppt),
+        _ => None,
+    };
+    match format {
+        Some(format) if !["doc", "xls", "ppt", "pps", "pot"].contains(&named.as_str()) => {
+            let reader = std::io::BufReader::new(std::fs::File::open(input)?);
+            Ok(match options {
+                Some(options) => Document::from_reader_with(reader, format, options)?,
+                None => Document::from_reader(reader, format)?,
+            })
+        }
+        _ => Ok(match options {
+            Some(options) => Document::open_with(input, options)?,
+            None => Document::open(input)?,
+        }),
+    }
 }
 
 /// Parse a document's bytes into the anydoc model. `format` is what the

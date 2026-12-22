@@ -329,7 +329,13 @@ impl Styles {
     /// The properties of the style `name` names, over the default of its
     /// family: the automatic style, then the named styles above it.
     pub fn resolve(&self, name: Option<&str>, family: Family) -> Props {
-        let mut out = self.defaults.get(&family).cloned().unwrap_or_default();
+        self.own(name).over(&self.defaults.get(&family).cloned().unwrap_or_default())
+    }
+
+    /// The properties of the style `name` names and of the styles above
+    /// it, without the default of a family.
+    pub fn own(&self, name: Option<&str>) -> Props {
+        let mut out = Props::default();
         if let Some(name) = name {
             let mut layers: Vec<Props> = Vec::new();
             let mut next = self.automatic.get(name).or_else(|| self.named.get(name));
